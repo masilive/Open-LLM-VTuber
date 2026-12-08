@@ -1,30 +1,128 @@
 [
-    {
-        "name": "mao_pro",
-        "description": "",
-        "url": "/live2d-models/mao_pro/runtime/mao_pro.model3.json",
-        "kScale": 0.5,
-        "initialXshift": 0,
-        "initialYshift": 0,
-        "kXOffset": 1150,
-        "idleMotionGroupName": "Idle",
-        "emotionMap": {
-            "neutral": 0,
-            "anger": 2,
-            "disgust": 2,
-            "fear": 1,
-            "joy": 3,
-            "smirk": 3,
-            "sadness": 1,
-            "surprise": 3
-        },
-        "tapMotions": {
-            "HitAreaHead": {
-                "": 1
-            },
-            "HitAreaBody": {
-                "": 1
-            }
-        }
+  {
+    "name": "mao_pro",
+    "description": "Niziiro Mao PRO: expressive front-facing companion with eight expressions and interactive gestures",
+    "url": "/live2d-models/mao_pro/runtime/mao_pro.model3.json",
+    "kScale": 0.5,
+    "initialXshift": 0,
+    "initialYshift": 0,
+    "kXOffset": 1150,
+    "idleMotionGroupName": "Idle",
+    "defaultEmotion": 0,
+    "emotionMap": {
+      "neutral": 0,
+      "calm": 0,
+      "confidence": 0,
+      "joy": 1,
+      "affection": 1,
+      "encouragement": 1,
+      "relaxation": 2,
+      "thinking": 2,
+      "excitement": 3,
+      "delight": 3,
+      "sadness": 4,
+      "concern": 4,
+      "embarrassment": 5,
+      "nervousness": 5,
+      "surprise": 6,
+      "fear": 6,
+      "anger": 7,
+      "frustration": 7
+    },
+    "tapMotions": {
+      "HitAreaHead": {
+        "TapHead": 6,
+        "Greet": 2
+      },
+      "HitAreaBody": {
+        "TapBody": 6,
+        "Celebrate": 2
+      }
     }
+  },
+  {
+    "name": "shizuku",
+    "description": "Shizuku: classic sample character with expressive hand motions",
+    "url": "/live2d-models/shizuku/runtime/shizuku.model3.json",
+    "kScale": 0.45,
+    "initialXshift": 0,
+    "initialYshift": 0,
+    "idleMotionGroupName": "Idle",
+    "emotionMap": {},
+    "tapMotions": {
+      "HitAreaBody": {
+        "Tap": 4,
+        "FlickUp": 3,
+        "Flick3": 2
+      }
+    }
+  },
+  {
+    "name": "haru",
+    "description": "Haru: expressive greeter with eight facial expressions and a large gesture library",
+    "url": "/live2d-models/haru/Haru.model3.json",
+    "kScale": 0.5,
+    "initialXshift": 0,
+    "initialYshift": 0,
+    "idleMotionGroupName": "Idle",
+    "defaultEmotion": 0,
+    "emotionMap": {
+      "neutral": 0,
+      "calm": 0,
+      "surprise": 1,
+      "fear": 1,
+      "anger": 2,
+      "frustration": 2,
+      "sadness": 3,
+      "concern": 3,
+      "joy": 4,
+      "delight": 4,
+      "encouragement": 4,
+      "curiosity": 5,
+      "embarrassment": 6,
+      "affection": 6,
+      "weariness": 7,
+      "thinking": 7
+    },
+    "tapMotions": {
+      "HitArea": {
+        "TapBody": 5,
+        "Gestures": 3
+      },
+      "HitArea2": {
+        "TapBody": 4,
+        "Gestures": 4
+      }
+    }
+  },
+  {
+    "name": "hiyori",
+    "description": "Hiyori Momose: energetic sample character with a rich idle-motion repertoire",
+    "url": "/live2d-models/hiyori/Hiyori.model3.json",
+    "kScale": 0.5,
+    "initialXshift": 0,
+    "initialYshift": 0,
+    "idleMotionGroupName": "Idle",
+    "emotionMap": {},
+    "tapMotions": {
+      "HitArea": {
+        "TapBody": 1
+      }
+    }
+  },
+  {
+    "name": "rice",
+    "description": "Rice Glassfield: polished sample character with subtle idle and tap motions",
+    "url": "/live2d-models/rice/Rice.model3.json",
+    "kScale": 0.7,
+    "initialXshift": 0,
+    "initialYshift": 0,
+    "idleMotionGroupName": "Idle",
+    "emotionMap": {},
+    "tapMotions": {
+      "HitAreaBody": {
+        "TapBody": 1
+      }
+    }
+  }
 ]
