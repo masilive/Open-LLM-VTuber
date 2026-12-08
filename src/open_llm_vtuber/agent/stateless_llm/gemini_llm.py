@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -18,6 +19,17 @@ from .stateless_llm_interface import StatelessLLMInterface
 _DATA_URL_PATTERN = re.compile(
     r"^data:(?P<mime_type>[^;,]+);base64,(?P<data>.+)$", re.DOTALL
 )
+_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+_DEFAULT_FALLBACK_MODELS = ("gemini-3.1-flash-lite",)
+_FALLBACK_ELIGIBLE_STATUS_CODES = {404, 408, 409, 429, 500, 502, 503, 504}
+_RETRY_IN_DURATION_PATTERN = re.compile(
+    r"retry in (?:(?P<hours>\d+(?:\.\d+)?)h)?(?:(?P<minutes>\d+(?:\.\d+)?)m)?(?P<seconds>\d+(?:\.\d+)?)s",
+    re.IGNORECASE,
+)
+_RETRY_DELAY_JSON_PATTERN = re.compile(
+    r"[\"']retryDelay[\"']\s*:\s*[\"'](?P<seconds>\d+(?:\.\d+)?)s[\"']",
+    re.IGNORECASE,
+)
 
 
 class AsyncLLM(StatelessLLMInterface):
@@ -25,23 +37,32 @@ class AsyncLLM(StatelessLLMInterface):
 
     def __init__(
         self,
-        model: str = "gemini-flash-latest",
+        model: str = _DEFAULT_MODEL,
         llm_api_key: str | None = None,
         temperature: float = 1.0,
         thinking_level: str = "medium",
+        fallback_models: list[str] | None = None,
     ) -> None:
         """Initialize a native Gemini streaming client.
 
         Args:
-            model: Gemini model identifier. The default tracks the latest Flash model.
+            model: Gemini model identifier.
             llm_api_key: Gemini Developer API key. If omitted, the SDK can use its
                 own supported environment configuration.
             temperature: Sampling temperature.
             thinking_level: Reasoning depth: minimal, low, medium, or high.
+            fallback_models: Gemini models to try when the primary model fails
+                before producing content. Pass an empty list to disable fallback.
         """
         self.model = model
         self.temperature = temperature
         self.thinking_level = self._parse_thinking_level(thinking_level)
+        self.fallback_models = (
+            list(_DEFAULT_FALLBACK_MODELS)
+            if fallback_models is None
+            else list(fallback_models)
+        )
+        self._model_retry_after: dict[str, float] = {}
         self.client = genai.Client(
             api_key=llm_api_key,
             http_options=types.HttpOptions(api_version="v1beta"),
@@ -280,6 +301,105 @@ class AsyncLLM(StatelessLLMInterface):
             ),
         )
 
+    def _candidate_models(self) -> list[str]:
+        """Return currently usable primary and fallback models without duplicates."""
+        candidates: list[str] = []
+        now = time.monotonic()
+        for model in [self.model, *self.fallback_models]:
+            normalized = str(model or "").strip()
+            if not normalized or normalized in candidates:
+                continue
+            retry_after = self._model_retry_after.get(normalized, 0)
+            if retry_after <= now:
+                self._model_retry_after.pop(normalized, None)
+                candidates.append(normalized)
+            else:
+                logger.debug(
+                    "Skipping Gemini model {} for {:.1f} seconds after a recent provider failure.",
+                    normalized,
+                    retry_after - now,
+                )
+        return candidates
+
+    @staticmethod
+    def _should_fallback(exc: genai_errors.APIError) -> bool:
+        """Return whether an API failure is appropriate for model fallback."""
+        return exc.code in _FALLBACK_ELIGIBLE_STATUS_CODES
+
+    @staticmethod
+    def _parse_retry_delay(exc: genai_errors.APIError) -> float | None:
+        """Parse the provider-supplied retry delay from a Gemini API error."""
+        error_text = str(exc)
+        json_delay = _RETRY_DELAY_JSON_PATTERN.search(error_text)
+        if json_delay:
+            return float(json_delay.group("seconds"))
+
+        duration = _RETRY_IN_DURATION_PATTERN.search(error_text)
+        if not duration:
+            return None
+        hours = float(duration.group("hours") or 0)
+        minutes = float(duration.group("minutes") or 0)
+        seconds = float(duration.group("seconds") or 0)
+        return hours * 3600 + minutes * 60 + seconds
+
+    @classmethod
+    def _fallback_cooldown_seconds(cls, exc: genai_errors.APIError) -> float:
+        """Return how long a failed model should be skipped before retrying."""
+        if exc.code == 404:
+            return 24 * 60 * 60
+        if exc.code == 429:
+            return min(cls._parse_retry_delay(exc) or 5 * 60, 24 * 60 * 60)
+        if exc.code in {500, 502, 503, 504}:
+            return 60
+        return 30
+
+    def _mark_model_failed(self, model: str, exc: genai_errors.APIError) -> None:
+        """Temporarily skip a model after a fallback-eligible provider failure."""
+        cooldown = self._fallback_cooldown_seconds(exc)
+        self._model_retry_after[model] = time.monotonic() + cooldown
+
+    async def _stream_completion(
+        self,
+        model: str,
+        contents: list[types.Content],
+        generation_config: types.GenerateContentConfig,
+    ) -> AsyncIterator[str | list[ToolCallObject]]:
+        """Stream one completion attempt for a specific Gemini model.
+
+        Args:
+            model: Gemini model identifier for this attempt.
+            contents: Gemini-native conversation contents.
+            generation_config: Gemini generation configuration.
+
+        Yields:
+            Incremental text chunks followed by complete tool calls when present.
+        """
+        stream = None
+        try:
+            stream = await self.client.aio.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=generation_config,
+            )
+
+            function_calls: list[types.FunctionCall] = []
+            async for chunk in stream:
+                if chunk.function_calls:
+                    function_calls.extend(chunk.function_calls)
+                if chunk.text:
+                    yield chunk.text
+
+            if function_calls:
+                yield [
+                    self._convert_function_call(function_call, index)
+                    for index, function_call in enumerate(function_calls)
+                ]
+        finally:
+            if stream is not None:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+
     async def close(self) -> None:
         """Close asynchronous network resources owned by the Gemini client."""
         aclose = getattr(self.client.aio, "aclose", None)
@@ -303,7 +423,6 @@ class AsyncLLM(StatelessLLMInterface):
             Incremental text chunks followed by a list of complete tool calls when
             Gemini requests function execution.
         """
-        stream = None
         try:
             contents, system_instruction = self._convert_messages(messages, system)
             generation_config = types.GenerateContentConfig(
@@ -315,36 +434,71 @@ class AsyncLLM(StatelessLLMInterface):
                 ),
                 tools=self._convert_tools(tools),
             )
-
-            stream = await self.client.aio.models.generate_content_stream(
-                model=self.model,
-                contents=contents,
-                config=generation_config,
-            )
-
-            function_calls: list[types.FunctionCall] = []
-            async for chunk in stream:
-                if chunk.function_calls:
-                    function_calls.extend(chunk.function_calls)
-                if chunk.text:
-                    yield chunk.text
-
-            if function_calls:
-                yield [
-                    self._convert_function_call(function_call, index)
-                    for index, function_call in enumerate(function_calls)
-                ]
-
-        except genai_errors.APIError as exc:
-            logger.error(f"Gemini API error while generating a response: {exc}")
-            yield "Error calling the Gemini endpoint: Error occurred while generating response. See the logs for details."
         except Exception as exc:
-            logger.exception(
-                f"Unexpected Gemini error while generating a response: {exc}"
-            )
+            logger.exception(f"Unexpected Gemini request preparation error: {exc}")
             yield "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
-        finally:
-            if stream is not None:
-                aclose = getattr(stream, "aclose", None)
-                if aclose is not None:
-                    await aclose()
+            return
+
+        candidate_models = self._candidate_models()
+        if not candidate_models:
+            logger.warning(
+                "All configured Gemini models are temporarily skipped after recent provider failures."
+            )
+
+        for model_index, model in enumerate(candidate_models):
+            emitted_content = False
+            try:
+                async for event in self._stream_completion(
+                    model, contents, generation_config
+                ):
+                    emitted_content = True
+                    yield event
+                if model_index:
+                    logger.warning(
+                        "Gemini fallback model {} generated the response after earlier model failure.",
+                        model,
+                    )
+                return
+            except genai_errors.APIError as exc:
+                if emitted_content:
+                    logger.error(
+                        "Gemini model {} failed after partial content was emitted: {}",
+                        model,
+                        exc,
+                    )
+                    break
+
+                if self._should_fallback(exc):
+                    self._mark_model_failed(model, exc)
+
+                next_model = (
+                    candidate_models[model_index + 1]
+                    if model_index + 1 < len(candidate_models)
+                    else None
+                )
+                if next_model and self._should_fallback(exc):
+                    logger.warning(
+                        "Gemini model {} failed before generating content with status {}: {}. Falling back to {}.",
+                        model,
+                        exc.code,
+                        exc,
+                        next_model,
+                    )
+                    continue
+
+                logger.error(
+                    "Gemini API error while generating a response with model {}: {}",
+                    model,
+                    exc,
+                )
+                break
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected Gemini error while generating a response with model {}: {}",
+                    model,
+                    exc,
+                )
+                yield "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
+                return
+
+        yield "Error calling the Gemini endpoint: Error occurred while generating response. See the logs for details."

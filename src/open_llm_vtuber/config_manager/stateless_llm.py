@@ -155,7 +155,10 @@ class GeminiConfig(StatelessLLMBaseConfig):
     """Configuration for the native Gemini API."""
 
     llm_api_key: str = Field("${GEMINI_API_KEY}", alias="llm_api_key")
-    model: str = Field("gemini-flash-latest", alias="model")
+    model: str = Field("gemini-3.5-flash-lite", alias="model")
+    fallback_models: list[str] = Field(
+        default_factory=lambda: ["gemini-3.1-flash-lite"], alias="fallback_models"
+    )
     temperature: float = Field(1.0, alias="temperature")
     thinking_level: Literal["minimal", "low", "medium", "high"] = Field(
         "medium", alias="thinking_level"
@@ -170,8 +173,12 @@ class GeminiConfig(StatelessLLMBaseConfig):
             zh="Gemini API 密钥。未设置或仍为占位符时会使用 GEMINI_API_KEY 环境变量。",
         ),
         "model": Description(
-            en="Gemini model name. The default tracks the latest Flash model.",
-            zh="Gemini 模型名称。默认跟踪最新的 Flash 模型。",
+            en="Gemini model name. Prefer an exact stable model over a mutable latest alias for predictable quota and behavior.",
+            zh="Gemini 模型名称。建议使用精确的稳定模型，而不是可变的 latest 别名，以保证配额和行为可预测。",
+        ),
+        "fallback_models": Description(
+            en="Gemini models to try when the primary model is unavailable, overloaded, not found, or quota-limited before generating content. Set to an empty list to disable fallback.",
+            zh="当主模型在生成内容前不可用、过载、不存在或配额耗尽时尝试的 Gemini 模型。设置为空列表可禁用回退。",
         ),
         "temperature": Description(
             en="Sampling temperature, between 0 and 2.",
