@@ -469,17 +469,7 @@ class BasicMemoryAgent(AgentInterface):
                         assistant_message_for_api = {
                             "role": "assistant",
                             "content": current_turn_text if current_turn_text else None,
-                            "tool_calls": [
-                                {
-                                    "id": tc.id,
-                                    "type": tc.type,
-                                    "function": {
-                                        "name": tc.function.name,
-                                        "arguments": tc.function.arguments,
-                                    },
-                                }
-                                for tc in pending_tool_calls
-                            ],
+                            "tool_calls": [tc.to_dict() for tc in pending_tool_calls],
                         }
                         break
                     elif event == "__API_NOT_SUPPORT_TOOLS__":

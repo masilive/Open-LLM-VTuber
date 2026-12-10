@@ -68,26 +68,58 @@ class ToolCallObject:
         type (str): Type of the tool call, typically "function".
         index (int): Index of the tool call in the sequence.
         function (ToolCallFunctionObject): Function information for the tool call.
+        provider_data (dict[str, Any]): Opaque provider-specific metadata that must
+            round-trip with the tool call. Callers should treat this as opaque.
     """
 
     id: Optional[str] = None
     type: str = "function"
     index: int = 0
     function: ToolCallFunctionObject = field(default_factory=ToolCallFunctionObject)
+    provider_data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the OpenAI-style tool-call dictionary used in message history.
+
+        Returns:
+            dict[str, Any]: A dict with id, type, and function keys, plus
+                provider_data when provider metadata is present. Note that
+                provider_data is opaque and may contain non-JSON-serializable
+                values (e.g. bytes); it is only safe for in-process transport.
+        """
+        serialized = {
+            "id": self.id,
+            "type": self.type,
+            "function": {
+                "name": self.function.name,
+                "arguments": self.function.arguments,
+            },
+        }
+        if self.provider_data:
+            serialized["provider_data"] = dict(self.provider_data)
+        return serialized
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ToolCallObject":
         """Create a ToolCallObject from a dictionary
 
         Args:
-            data (dict[str, Any]): dictionary containing tool call data.
+            data (dict[str, Any]): dictionary containing tool call data. Missing
+                keys fall back to safe defaults so partially populated dicts
+                (such as serialized history entries) still deserialize.
 
         Returns:
             ToolCallObject: A new ToolCallObject instance.
         """
+        function_data = data.get("function") or {}
         function = ToolCallFunctionObject(
-            name=data["function"]["name"], arguments=data["function"]["arguments"]
+            name=function_data.get("name") or "",
+            arguments=function_data.get("arguments") or "",
         )
         return cls(
-            id=data["id"], type=data["type"], index=data["index"], function=function
+            id=data.get("id"),
+            type=data.get("type") or "function",
+            index=data.get("index") or 0,
+            function=function,
+            provider_data=data.get("provider_data") or {},
         )

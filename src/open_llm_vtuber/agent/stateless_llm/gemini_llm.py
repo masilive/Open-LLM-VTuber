@@ -221,10 +221,27 @@ class AsyncLLM(StatelessLLMInterface):
                     function_name = function.get("name")
                     if not function_name:
                         continue
+                    provider_data = tool_call.get("provider_data")
+                    if not isinstance(provider_data, dict):
+                        provider_data = {}
+                    thought_signature = provider_data.get("thought_signature")
+                    if thought_signature is not None and not isinstance(
+                        thought_signature, bytes
+                    ):
+                        logger.warning(
+                            "Dropping malformed Gemini thought signature of type {}.",
+                            type(thought_signature).__name__,
+                        )
+                        thought_signature = None
                     parts.append(
-                        types.Part.from_function_call(
-                            name=str(function_name),
-                            args=self._parse_tool_arguments(function.get("arguments")),
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name=str(function_name),
+                                args=self._parse_tool_arguments(
+                                    function.get("arguments")
+                                ),
+                            ),
+                            thought_signature=thought_signature,
                         )
                     )
                 if parts:
@@ -288,9 +305,13 @@ class AsyncLLM(StatelessLLMInterface):
     def _convert_function_call(
         function_call: types.FunctionCall,
         index: int,
+        thought_signature: bytes | None = None,
     ) -> ToolCallObject:
         """Convert a Gemini function call into the project's OpenAI-style type."""
         arguments = function_call.args or {}
+        provider_data = {}
+        if thought_signature:
+            provider_data["thought_signature"] = thought_signature
         return ToolCallObject(
             id=function_call.id or f"gemini-function-call-{index}",
             type="function",
@@ -299,6 +320,7 @@ class AsyncLLM(StatelessLLMInterface):
                 name=function_call.name or "",
                 arguments=json.dumps(arguments, ensure_ascii=False),
             ),
+            provider_data=provider_data,
         )
 
     def _candidate_models(self) -> list[str]:
@@ -382,17 +404,37 @@ class AsyncLLM(StatelessLLMInterface):
                 config=generation_config,
             )
 
-            function_calls: list[types.FunctionCall] = []
+            function_calls: list[tuple[types.FunctionCall, bytes | None]] = []
+            pending_signature: bytes | None = None
             async for chunk in stream:
-                if chunk.function_calls:
-                    function_calls.extend(chunk.function_calls)
-                if chunk.text:
-                    yield chunk.text
+                text_parts: list[str] = []
+                for candidate in chunk.candidates or []:
+                    content = candidate.content
+                    if not content:
+                        continue
+                    for part in content.parts or []:
+                        if part.thought_signature:
+                            pending_signature = part.thought_signature
+                        if part.text:
+                            text_parts.append(part.text)
+                        if part.function_call:
+                            signature = part.thought_signature
+                            if signature is None and not function_calls:
+                                signature = pending_signature
+                            function_calls.append((part.function_call, signature))
+                if text_parts:
+                    yield "".join(text_parts)
 
             if function_calls:
                 yield [
-                    self._convert_function_call(function_call, index)
-                    for index, function_call in enumerate(function_calls)
+                    self._convert_function_call(
+                        function_call,
+                        index,
+                        thought_signature=thought_signature,
+                    )
+                    for index, (function_call, thought_signature) in enumerate(
+                        function_calls
+                    )
                 ]
         finally:
             if stream is not None:
