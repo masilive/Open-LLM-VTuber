@@ -153,7 +153,8 @@ character_config:
 
       gemini_llm:
         llm_api_key: '${GEMINI_API_KEY}' # Gemini API 密钥
-        model: 'gemini-flash-latest' # 使用的模型
+        model: 'gemini-3.5-flash-lite' # 使用的模型
+        fallback_models: ['gemini-3.1-flash-lite'] # 当主模型不可用、过载或配额耗尽时使用的备用模型
         temperature: 1.0 # 温度，介于 0 到 2 之间
         thinking_level: 'medium' # 推理深度：minimal、low、medium 或 high
 

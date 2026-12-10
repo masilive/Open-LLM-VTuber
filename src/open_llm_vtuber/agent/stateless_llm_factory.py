@@ -41,6 +41,7 @@ class LLMFactory:
                 llm_api_key=kwargs.get("llm_api_key"),
                 temperature=kwargs.get("temperature"),
                 thinking_level=kwargs.get("thinking_level"),
+                fallback_models=kwargs.get("fallback_models"),
             )
 
         if (
