@@ -86,6 +86,7 @@ addopts = "-q"
 [dependency-groups]
 dev = [
     "coverage==7.16.2",
+    "playwright>=1.55,<2",
     "pytest==8.3.4",
     "pytest-asyncio==0.25.3",
     "pytest-cov==6.1.1",
