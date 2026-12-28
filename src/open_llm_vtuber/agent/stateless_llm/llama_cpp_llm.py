@@ -3,11 +3,14 @@ This class provides a stateless interface to llama.cpp for language generation.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, List, Dict, Any
 from llama_cpp import Llama
 from loguru import logger
 
 from .stateless_llm_interface import StatelessLLMInterface
+
+_STREAM_END = object()
 
 
 class LLM(StatelessLLMInterface):
@@ -30,6 +33,10 @@ class LLM(StatelessLLMInterface):
         except Exception as e:
             logger.critical(f"Failed to initialize Llama model: {e}")
             raise
+        # A Llama instance is not thread safe: it gets one worker thread, and one
+        # generation at a time even when several sessions share it.
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llama")
+        self._generation_lock = asyncio.Lock()
 
     async def chat_completion(
         self, messages: List[Dict[str, Any]], system: str = None
@@ -44,7 +51,7 @@ class LLM(StatelessLLMInterface):
         Yields:
         - str: The content of each chunk from the model response.
         """
-        logger.debug(f"Generating completion for messages: {messages}")
+        logger.debug(f"Generating completion for {len(messages)} messages")
 
         try:
             # Add system prompt if provided
@@ -55,21 +62,27 @@ class LLM(StatelessLLMInterface):
                     *messages,
                 ]
 
-            # Create chat completion in a separate thread to avoid blocking
-            chat_completion = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: self.llm.create_chat_completion(
-                    messages=messages_with_system,
-                    stream=True,
-                ),
-            )
+            loop = asyncio.get_running_loop()
+            async with self._generation_lock:
+                chat_completion = await loop.run_in_executor(
+                    self._worker,
+                    lambda: self.llm.create_chat_completion(
+                        messages=messages_with_system,
+                        stream=True,
+                    ),
+                )
 
-            # Process chunks
-            for chunk in chat_completion:
-                if chunk.get("choices") and chunk["choices"][0].get("delta"):
-                    content = chunk["choices"][0]["delta"].get("content", "")
-                    if content:
-                        yield content
+                # Each token is computed inside next(), so it runs off the loop.
+                while True:
+                    chunk = await loop.run_in_executor(
+                        self._worker, next, chat_completion, _STREAM_END
+                    )
+                    if chunk is _STREAM_END:
+                        break
+                    if chunk.get("choices") and chunk["choices"][0].get("delta"):
+                        content = chunk["choices"][0]["delta"].get("content", "")
+                        if content:
+                            yield content
 
         except Exception as e:
             logger.error(f"Error in chat completion: {e}")

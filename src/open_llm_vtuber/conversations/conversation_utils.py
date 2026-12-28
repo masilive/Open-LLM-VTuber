@@ -15,6 +15,10 @@ from ..live2d_model import Live2dModel
 from ..tts.tts_interface import TTSInterface
 from ..utils.stream_audio import async_prepare_audio_payload
 
+# A client that never reports the end of playback must not block its next turn
+# forever.
+PLAYBACK_TIMEOUT_SECONDS = 600
+
 
 # Convert class methods to standalone functions
 def create_batch_input(
@@ -71,10 +75,13 @@ async def process_agent_output(
         else:
             logger.warning(f"Unknown output type: {type(output)}")
     except Exception as e:
-        logger.error(f"Error processing agent output: {e}")
+        logger.exception(f"Error processing agent output: {e}")
         await websocket_send(
             json.dumps(
-                {"type": "error", "message": f"Error processing response: {str(e)}"}
+                {
+                    "type": "error",
+                    "message": "Error processing response. See the server logs for details.",
+                }
             )
         )
 
@@ -96,7 +103,13 @@ async def handle_sentence_output(
 
         if translate_engine:
             if len(re.sub(r'[\s.,!?，。！？\'"』」）】\s]+', "", tts_text)):
-                tts_text = translate_engine.translate(tts_text)
+                try:
+                    # Translators are blocking HTTP clients.
+                    tts_text = await asyncio.to_thread(
+                        translate_engine.translate, tts_text
+                    )
+                except Exception as e:
+                    logger.error(f"Translation failed, speaking the original: {e}")
             logger.info(f"🏃 Text after translation: '''{tts_text}'''...")
         else:
             logger.debug("🚫 No translation engine available. Skipping translation.")
@@ -174,7 +187,9 @@ async def finalize_conversation_turn(
         await websocket_send(json.dumps({"type": "backend-synth-complete"}))
 
         response = await message_handler.wait_for_response(
-            client_uid, "frontend-playback-complete"
+            client_uid,
+            "frontend-playback-complete",
+            timeout=PLAYBACK_TIMEOUT_SECONDS,
         )
 
         if not response:
@@ -207,9 +222,11 @@ async def send_conversation_end_signal(
     await websocket_send(json.dumps(chain_end_msg))
 
     if broadcast_ctx and broadcast_ctx.broadcast_func and broadcast_ctx.group_members:
+        # The current client has received it above.
         await broadcast_ctx.broadcast_func(
             broadcast_ctx.group_members,
             chain_end_msg,
+            broadcast_ctx.current_client_uid,
         )
 
     logger.info(f"😎👍✅ Conversation Chain {session_emoji} completed!")

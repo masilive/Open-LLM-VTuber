@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import suppress
 from typing import AsyncIterator, List, Dict, Any
 from .agent_interface import AgentInterface
 from ..output_types import SentenceOutput
@@ -15,6 +17,10 @@ from letta_client import Letta
 class LettaAgent(AgentInterface):
     """
     Custom Letta class to interface with the Letta server.
+
+    The conversation lives on the Letta server under the configured agent ID, so
+    there is nothing to separate per client: ``new_session`` returns this agent,
+    and all sessions talk to the same server-side memory.
     """
 
     def __init__(
@@ -58,35 +64,46 @@ class LettaAgent(AgentInterface):
         pass
 
     async def generator_to_async(self, gen):
-        for item in gen:
-            yield item
+        """Iterate a blocking stream without blocking the event loop."""
+        iterator = iter(gen)
+        end = object()
+        try:
+            while True:
+                item = await asyncio.to_thread(next, iterator, end)
+                if item is end:
+                    break
+                yield item
+        finally:
+            close = getattr(gen, "close", None)
+            if close:
+                # After a cancellation the reading thread may still be busy.
+                with suppress(ValueError):
+                    close()
 
     async def chat(self, input_data: BatchInput) -> AsyncIterator[SentenceOutput]:
         messages = self._to_messages(input_data)
+        messages_api = self.client.agents.messages
+        # Renamed from create_stream() to stream() in letta-client 1.x.
+        create_stream = getattr(messages_api, "create_stream", None) or (
+            messages_api.stream
+        )
         stream = self.generator_to_async(
-            self.client.agents.messages.create_stream(
+            await asyncio.to_thread(
+                create_stream,
                 agent_id=self.id,
                 messages=messages,
                 stream_tokens=True,
             )
         )
 
-        complete_response = ""
         async for token in stream:
-            if token.message_type == "reasoning_message":
-                # This part is reasoning information and should not be displayed
-                token = token.reasoning
+            # Reasoning, tool and ping events are not part of the reply.
+            if token.message_type != "assistant_message":
                 continue
-            elif token.message_type == "assistant_message":
-                # This part is the result that needs to be displayed, it is the final result
-                # logger.info('Test message')
-                # logger.info(token)
-                token = token.content
-            else:
-                continue
-
-            yield token
-            complete_response += token
+            content = token.content
+            if not isinstance(content, str):
+                content = "".join(getattr(part, "text", "") for part in content)
+            yield content
 
     def _to_text_prompt(self, input_data: BatchInput) -> str:
         """

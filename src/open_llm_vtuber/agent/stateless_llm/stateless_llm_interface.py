@@ -2,6 +2,14 @@ import abc
 from typing import AsyncIterator, List, Dict, Any
 
 
+class LLMErrorMessage(str):
+    """Text an LLM client yields to report a provider failure.
+
+    It is shown to the user like any reply, but it is not something the model
+    said, so agents must not add it to the conversation memory.
+    """
+
+
 class StatelessLLMInterface(metaclass=abc.ABCMeta):
     """
     Interface for a stateless language model.

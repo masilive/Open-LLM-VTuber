@@ -9,6 +9,34 @@ from ..input_types import BaseInput
 class AgentInterface(ABC):
     """Base interface for all agent implementations"""
 
+    # True when the latest reply contains a provider error message, which should
+    # not be saved to the chat history as something the AI said.
+    last_response_failed: bool = False
+
+    def new_session(self, *, tool_manager=None, tool_executor=None) -> "AgentInterface":
+        """Return the agent to use for one client session.
+
+        Agents that hold conversation state return a separate instance that
+        shares the model client but nothing about the conversation. The default
+        returns this agent, for agents that keep no state in this process.
+
+        Args:
+            tool_manager: Tools available to this session.
+            tool_executor: Executor bound to this session's MCP client.
+
+        Returns:
+            AgentInterface: The session's agent.
+        """
+        return self
+
+    def bind_tools(self, tool_manager, tool_executor) -> None:
+        """Replace the tools of an agent that supports tool calling.
+
+        Args:
+            tool_manager: Tools available to the agent.
+            tool_executor: Executor that runs them.
+        """
+
     @abstractmethod
     async def chat(self, input_data: BaseInput) -> AsyncIterator[BaseOutput]:
         """

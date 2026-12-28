@@ -3,6 +3,7 @@ import json
 import re
 import uuid
 from datetime import datetime
+from functools import partial
 from typing import List, Optional, Dict
 from loguru import logger
 
@@ -11,6 +12,10 @@ from ..live2d_model import Live2dModel
 from ..tts.tts_interface import TTSInterface
 from ..utils.stream_audio import async_prepare_audio_payload, prepare_audio_payload
 from .types import WebSocketSend
+
+# Sentences of one reply synthesized at the same time. More than this overloads
+# local engines and trips the rate limits of hosted ones.
+MAX_CONCURRENT_TTS = 4
 
 
 class TTSTaskManager:
@@ -26,6 +31,7 @@ class TTSTaskManager:
         # Counter for maintaining order
         self._sequence_counter = 0
         self._next_sequence_to_send = 0
+        self._synthesis_slots = asyncio.Semaphore(MAX_CONCURRENT_TTS)
 
     async def speak(
         self,
@@ -95,10 +101,12 @@ class TTSTaskManager:
         Runs continuously until all payloads are processed.
         """
         buffered_payloads: Dict[int, Dict] = {}
+        # clear() replaces the queue; this task stays with its own.
+        queue = self._payload_queue
 
         while True:
             try:
-                payload, sequence_number = await self._payload_queue.get()
+                payload, sequence_number = await queue.get()
             except asyncio.CancelledError:
                 break
 
@@ -108,10 +116,14 @@ class TTSTaskManager:
                 # Send payloads in order
                 while self._next_sequence_to_send in buffered_payloads:
                     next_payload = buffered_payloads.pop(self._next_sequence_to_send)
-                    await websocket_send(json.dumps(next_payload))
+                    try:
+                        await websocket_send(json.dumps(next_payload))
+                    except Exception as e:
+                        # Keep draining, or wait_for_delivery would hang.
+                        logger.error(f"Failed to send audio payload: {e}")
                     self._next_sequence_to_send += 1
             finally:
-                self._payload_queue.task_done()
+                queue.task_done()
 
     async def wait_for_delivery(self) -> None:
         """Wait until every queued audio payload has been sent in sequence."""
@@ -147,8 +159,15 @@ class TTSTaskManager:
     ) -> None:
         """Process TTS generation and queue the result for ordered delivery"""
         audio_file_path = None
+        generation = None
         try:
-            audio_file_path = await self._generate_audio(tts_engine, tts_text)
+            async with self._synthesis_slots:
+                generation = asyncio.ensure_future(
+                    self._generate_audio(tts_engine, tts_text)
+                )
+                # Engines that run in a thread cannot be stopped, so let the
+                # synthesis finish and delete whatever it produces.
+                audio_file_path = await asyncio.shield(generation)
             payload = await async_prepare_audio_payload(
                 audio_path=audio_file_path,
                 display_text=display_text,
@@ -156,6 +175,13 @@ class TTSTaskManager:
             )
             # Queue the payload with its sequence number
             await self._payload_queue.put((payload, sequence_number))
+
+        except asyncio.CancelledError:
+            if generation and not audio_file_path:
+                generation.add_done_callback(
+                    partial(self._remove_late_file, tts_engine)
+                )
+            raise
 
         except Exception as e:
             logger.error(f"Error preparing audio payload: {e}")
@@ -172,6 +198,14 @@ class TTSTaskManager:
                 tts_engine.remove_file(audio_file_path)
                 logger.debug("Audio cache file cleaned.")
 
+    @staticmethod
+    def _remove_late_file(tts_engine: TTSInterface, generation: asyncio.Task) -> None:
+        """Delete the file of a synthesis whose reply was cancelled."""
+        if generation.cancelled() or generation.exception():
+            return
+        if generation.result():
+            tts_engine.remove_file(generation.result())
+
     async def _generate_audio(self, tts_engine: TTSInterface, text: str) -> str:
         """Generate audio file from text"""
         logger.debug(f"🏃Generating audio for '''{text}'''...")
@@ -182,9 +216,14 @@ class TTSTaskManager:
 
     def clear(self) -> None:
         """Clear all pending tasks and reset state"""
+        for task in self.task_list:
+            task.cancel()
         self.task_list.clear()
         if self._sender_task:
             self._sender_task.cancel()
+            # A cancelled task is not "done" yet; drop it so that the next
+            # speak() starts a new sender.
+            self._sender_task = None
         self._sequence_counter = 0
         self._next_sequence_to_send = 0
         # Create a new queue to clear any pending items

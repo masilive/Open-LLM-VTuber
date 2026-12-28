@@ -38,7 +38,7 @@ class AgentFactory:
 
         if conversation_agent_choice == "basic_memory_agent":
             # Get the LLM provider choice from agent settings
-            basic_memory_settings: dict = agent_settings.get("basic_memory_agent", {})
+            basic_memory_settings: dict = agent_settings.get("basic_memory_agent") or {}
             llm_provider: str = basic_memory_settings.get("llm_provider")
 
             if not llm_provider:
@@ -46,14 +46,14 @@ class AgentFactory:
 
             # Get the LLM config for this provider
             llm_config: dict = llm_configs.get(llm_provider)
-            interrupt_method: Literal["system", "user"] = llm_config.pop(
-                "interrupt_method", "user"
-            )
-
             if not llm_config:
                 raise ValueError(
                     f"Configuration not found for LLM provider: {llm_provider}"
                 )
+            llm_config = dict(llm_config)
+            interrupt_method: Literal["system", "user"] = llm_config.pop(
+                "interrupt_method", "user"
+            )
 
             # Create the stateless LLM
             llm = StatelessLLMFactory.create_llm(
@@ -86,29 +86,13 @@ class AgentFactory:
             )
 
         elif conversation_agent_choice == "mem0_agent":
-            from .agents.mem0_llm import LLM as Mem0LLM
-
-            mem0_settings = agent_settings.get("mem0_agent", {})
-            if not mem0_settings:
-                raise ValueError("Mem0 agent settings not found")
-
-            # Validate required settings
-            required_fields = ["base_url", "model", "mem0_config"]
-            for field in required_fields:
-                if field not in mem0_settings:
-                    raise ValueError(
-                        f"Missing required field '{field}' in mem0_agent settings"
-                    )
-
-            return Mem0LLM(
-                user_id=kwargs.get("user_id", "default"),
-                system=system_prompt,
-                live2d_model=live2d_model,
-                **mem0_settings,
+            raise ValueError(
+                "mem0_agent is not implemented in this version. "
+                "Choose basic_memory_agent, hume_ai_agent or letta_agent."
             )
 
         elif conversation_agent_choice == "hume_ai_agent":
-            settings = agent_settings.get("hume_ai_agent", {})
+            settings = agent_settings.get("hume_ai_agent") or {}
             return HumeAIAgent(
                 api_key=settings.get("api_key"),
                 host=settings.get("host", "api.hume.ai"),
@@ -117,15 +101,15 @@ class AgentFactory:
             )
 
         elif conversation_agent_choice == "letta_agent":
-            settings = agent_settings.get("letta_agent", {})
+            settings = agent_settings.get("letta_agent") or {}
             return LettaAgent(
                 live2d_model=live2d_model,
                 id=settings.get("id"),
                 tts_preprocessor_config=tts_preprocessor_config,
-                faster_first_response=settings.get("faster_first_response"),
-                segment_method=settings.get("segment_method"),
-                host=settings.get("host"),
-                port=settings.get("port"),
+                faster_first_response=settings.get("faster_first_response", True),
+                segment_method=settings.get("segment_method", "pysbd"),
+                host=settings.get("host", "localhost"),
+                port=settings.get("port", 8283),
             )
 
         else:

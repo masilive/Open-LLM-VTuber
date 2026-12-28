@@ -1,3 +1,5 @@
+from contextlib import aclosing
+from copy import copy
 from typing import (
     AsyncIterator,
     List,
@@ -10,8 +12,11 @@ from typing import (
 )
 from loguru import logger
 from .agent_interface import AgentInterface
-from ..output_types import SentenceOutput, DisplayText
-from ..stateless_llm.stateless_llm_interface import StatelessLLMInterface
+from ..output_types import SentenceOutput
+from ..stateless_llm.stateless_llm_interface import (
+    LLMErrorMessage,
+    StatelessLLMInterface,
+)
 from ..stateless_llm.claude_llm import AsyncLLM as ClaudeAsyncLLM
 from ..stateless_llm.gemini_llm import AsyncLLM as GeminiAsyncLLM
 from ..stateless_llm.openai_compatible_llm import AsyncLLM as OpenAICompatibleAsyncLLM
@@ -29,6 +34,19 @@ from ...mcpp.tool_manager import ToolManager
 from ...mcpp.json_detector import StreamJSONDetector
 from ...mcpp.types import ToolCallObject
 from ...mcpp.tool_executor import ToolExecutor
+
+# Rounds of tool execution per reply before the model has to answer without.
+MAX_TOOL_ROUNDS = 8
+# Safety net against unbounded growth, far beyond any realistic conversation.
+MAX_MEMORY_MESSAGES = 1000
+
+_NO_TOOL_SUPPORT = "__API_NOT_SUPPORT_TOOLS__"
+_TOOL_LIMIT_ERROR = (
+    "Error: Tool call limit reached. Answer with the information you already have."
+)
+_TOOL_LIMIT_NOTICE = "[Tool call limit reached]"
+_NO_EXECUTOR_NOTICE = "[Error: ToolExecutor not configured]"
+_LLM_ERROR_NOTICE = "[Error from the LLM provider. See the server logs for details.]"
 
 
 class BasicMemoryAgent(AgentInterface):
@@ -63,49 +81,23 @@ class BasicMemoryAgent(AgentInterface):
         self._tool_prompts = tool_prompts or {}
         self._interrupt_handled = False
         self.prompt_mode_flag = False
+        # Assistant messages added to memory by the reply in progress.
+        self._turn_replies = []
+        self._group_context = None
+        self._owns_llm = True
 
-        self._tool_manager = tool_manager
-        self._tool_executor = tool_executor
         self._mcp_prompt_string = mcp_prompt_string
         self._json_detector = StreamJSONDetector()
-
-        self._formatted_tools_openai = []
-        self._formatted_tools_claude = []
-        if self._tool_manager:
-            self._formatted_tools_openai = self._tool_manager.get_formatted_tools(
-                "OpenAI"
-            )
-            self._formatted_tools_claude = self._tool_manager.get_formatted_tools(
-                "Claude"
-            )
-            logger.debug(
-                f"Agent received pre-formatted tools - OpenAI: {len(self._formatted_tools_openai)}, Claude: {len(self._formatted_tools_claude)}"
-            )
-        else:
-            logger.debug(
-                "ToolManager not provided, agent will not have pre-formatted tools."
-            )
+        self.bind_tools(tool_manager, tool_executor)
 
         self._set_llm(llm)
         self.set_system(system if system else self._system)
 
-        if self._use_mcpp and not all(
-            [
-                self._tool_manager,
-                self._tool_executor,
-                self._json_detector,
-            ]
-        ):
+        if self._use_mcpp and not (self._tool_manager and self._tool_executor):
             logger.warning(
                 "use_mcpp is True, but some MCP components are missing in the agent. Tool calling might not work as expected."
             )
-        elif not self._use_mcpp and any(
-            [
-                self._tool_manager,
-                self._tool_executor,
-                self._json_detector,
-            ]
-        ):
+        elif not self._use_mcpp and (self._tool_manager or self._tool_executor):
             logger.warning(
                 "use_mcpp is False, but some MCP components were passed to the agent."
             )
@@ -115,7 +107,60 @@ class BasicMemoryAgent(AgentInterface):
     def _set_llm(self, llm: StatelessLLMInterface):
         """Set the LLM for chat completion."""
         self._llm = llm
-        self.chat = self._chat_function_factory()
+
+    def bind_tools(
+        self,
+        tool_manager: Optional[ToolManager],
+        tool_executor: Optional[ToolExecutor],
+    ) -> None:
+        """Set the tools the agent can call and the executor that runs them.
+
+        Args:
+            tool_manager: Tools available to the agent.
+            tool_executor: Executor bound to an MCP client.
+        """
+        self._tool_manager = tool_manager
+        self._tool_executor = tool_executor
+        self._formatted_tools_openai = []
+        self._formatted_tools_claude = []
+        if tool_manager:
+            self._formatted_tools_openai = tool_manager.get_formatted_tools("OpenAI")
+            self._formatted_tools_claude = tool_manager.get_formatted_tools("Claude")
+            logger.debug(
+                f"Agent received pre-formatted tools - OpenAI: {len(self._formatted_tools_openai)}, Claude: {len(self._formatted_tools_claude)}"
+            )
+
+    def new_session(
+        self,
+        *,
+        tool_manager: Optional[ToolManager] = None,
+        tool_executor: Optional[ToolExecutor] = None,
+    ) -> "BasicMemoryAgent":
+        """Create an agent with its own memory for one client session.
+
+        The LLM client is shared, and the new agent never closes it.
+
+        Args:
+            tool_manager: Tools of the session; this agent's when omitted.
+            tool_executor: Executor of the session; this agent's when omitted.
+
+        Returns:
+            BasicMemoryAgent: An agent with empty memory and fresh state.
+        """
+        session = copy(self)
+        session._memory = []
+        session._turn_replies = []
+        session._group_context = None
+        session._interrupt_handled = False
+        session.prompt_mode_flag = False
+        session.last_response_failed = False
+        session._json_detector = StreamJSONDetector()
+        session._owns_llm = False
+        session.bind_tools(
+            tool_manager or self._tool_manager,
+            tool_executor or self._tool_executor,
+        )
+        return session
 
     def set_system(self, system: str):
         """Set the system prompt."""
@@ -126,61 +171,52 @@ class BasicMemoryAgent(AgentInterface):
 
         self._system = system
 
-    def _add_message(
-        self,
-        message: Union[str, List[Dict[str, Any]]],
-        role: str,
-        display_text: DisplayText | None = None,
-        skip_memory: bool = False,
-    ):
-        """Add message to memory."""
-        if skip_memory:
+    def _add_message(self, content: str, role: str):
+        """Add message to memory, skipping empty replies and exact repeats."""
+        if not content and role == "assistant":
             return
-
-        text_content = ""
-        if isinstance(message, list):
-            for item in message:
-                if item.get("type") == "text":
-                    text_content += item["text"] + " "
-            text_content = text_content.strip()
-        elif isinstance(message, str):
-            text_content = message
-        else:
-            logger.warning(
-                f"_add_message received unexpected message type: {type(message)}"
-            )
-            text_content = str(message)
-
-        if not text_content and role == "assistant":
-            return
-
-        message_data = {
-            "role": role,
-            "content": text_content,
-        }
-
-        if display_text:
-            if display_text.name:
-                message_data["name"] = display_text.name
-            if display_text.avatar:
-                message_data["avatar"] = display_text.avatar
-
         if (
             self._memory
             and self._memory[-1]["role"] == role
-            and self._memory[-1]["content"] == text_content
+            and self._memory[-1]["content"] == content
         ):
             return
 
+        message_data = {"role": role, "content": content}
         self._memory.append(message_data)
+        if role == "assistant":
+            self._turn_replies.append(message_data)
+        self._trim_memory()
+
+    def _trim_memory(self) -> None:
+        """Drop the oldest messages once the safety cap is exceeded."""
+        excess = len(self._memory) - MAX_MEMORY_MESSAGES
+        if excess <= 0:
+            return
+        del self._memory[:excess]
+        # Providers expect the conversation to open with the user.
+        while self._memory and self._memory[0]["role"] != "user":
+            del self._memory[0]
+        logger.warning(
+            f"Memory exceeded {MAX_MEMORY_MESSAGES} messages; dropped the oldest."
+        )
 
     def set_memory_from_history(self, conf_uid: str, history_uid: str) -> None:
         """Load memory from chat history."""
         messages = get_history(conf_uid, history_uid)
 
         self._memory = []
+        self._turn_replies = []
+        self._group_context = None
+        self._interrupt_handled = False
+        # "system" entries are interrupt markers: give them the same role that
+        # handle_interrupt uses, or the model would think it said them.
+        roles = {
+            "human": "user",
+            "system": "system" if self.interrupt_method == "system" else "user",
+        }
         for msg in messages:
-            role = "user" if msg["role"] == "human" else "assistant"
+            role = roles.get(msg["role"], "assistant")
             content = msg["content"]
             if isinstance(content, str) and content:
                 self._memory.append(
@@ -191,6 +227,7 @@ class BasicMemoryAgent(AgentInterface):
                 )
             else:
                 logger.warning(f"Skipping invalid message from history: {msg}")
+        self._trim_memory()
         logger.info(f"Loaded {len(self._memory)} messages from history.")
 
     def handle_interrupt(self, heard_response: str) -> None:
@@ -200,19 +237,22 @@ class BasicMemoryAgent(AgentInterface):
 
         self._interrupt_handled = True
 
-        if self._memory and self._memory[-1]["role"] == "assistant":
-            if not self._memory[-1]["content"].endswith("..."):
-                self._memory[-1]["content"] = heard_response + "..."
+        # Only the reply in progress is rewritten to what the user heard. With
+        # nothing heard, memory is left alone rather than erasing a reply.
+        if heard_response:
+            turn = {id(message) for message in self._turn_replies}
+            positions = [
+                index
+                for index, message in enumerate(self._memory)
+                if id(message) in turn
+            ]
+            heard = {"role": "assistant", "content": heard_response + "..."}
+            if positions:
+                for index in reversed(positions[1:]):
+                    del self._memory[index]
+                self._memory[positions[0]] = heard
             else:
-                self._memory[-1]["content"] = heard_response + "..."
-        else:
-            if heard_response:
-                self._memory.append(
-                    {
-                        "role": "assistant",
-                        "content": heard_response + "...",
-                    }
-                )
+                self._memory.append(heard)
 
         interrupt_role = "system" if self.interrupt_method == "system" else "user"
         self._memory.append(
@@ -248,27 +288,19 @@ class BasicMemoryAgent(AgentInterface):
         if text_prompt:
             user_content.append({"type": "text", "text": text_prompt})
 
-        if input_data.images:
-            image_added = False
-            for img_data in input_data.images:
-                if isinstance(img_data.data, str) and img_data.data.startswith(
-                    "data:image"
-                ):
-                    user_content.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": img_data.data, "detail": "auto"},
-                        }
-                    )
-                    image_added = True
-                else:
-                    logger.error(
-                        f"Invalid image data format: {type(img_data.data)}. Skipping image."
-                    )
-
-            if not image_added and not text_prompt:
-                logger.warning(
-                    "User input contains images but none could be processed."
+        for img_data in input_data.images or []:
+            if isinstance(img_data.data, str) and img_data.data.startswith(
+                "data:image"
+            ):
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": img_data.data, "detail": "auto"},
+                    }
+                )
+            else:
+                logger.error(
+                    f"Invalid image data format: {type(img_data.data)}. Skipping image."
                 )
 
         if user_content:
@@ -280,13 +312,47 @@ class BasicMemoryAgent(AgentInterface):
                 skip_memory = True
 
             if not skip_memory:
-                self._add_message(
-                    text_prompt if text_prompt else "[User provided image(s)]", "user"
-                )
+                self._add_message(text_prompt, "user")
         else:
             logger.warning("No content generated for user message.")
 
         return messages
+
+    async def _run_tools(
+        self,
+        tool_calls: List[Any],
+        caller_mode: Literal["Claude", "OpenAI", "Prompt"],
+        tool_round: int,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Execute one round of tool calls, or refuse it beyond the limit.
+
+        Args:
+            tool_calls: Calls requested by the model.
+            caller_mode: Result format to produce.
+            tool_round: Number of this round within the current reply.
+
+        Yields:
+            Tool status updates, then one ``final_tool_results`` item.
+        """
+        if tool_round > MAX_TOOL_ROUNDS:
+            logger.warning(f"Tool round limit of {MAX_TOOL_ROUNDS} reached.")
+            results = [
+                self._tool_executor.format_tool_result(
+                    caller_mode,
+                    call.id if isinstance(call, ToolCallObject) else call["id"],
+                    _TOOL_LIMIT_ERROR,
+                    True,
+                )
+                for call in tool_calls
+            ]
+            yield {"type": "final_tool_results", "results": results}
+            return
+
+        async for update in self._tool_executor.execute_tools(
+            tool_calls=tool_calls,
+            caller_mode=caller_mode,
+        ):
+            yield update
 
     async def _claude_tool_interaction_loop(
         self,
@@ -295,111 +361,89 @@ class BasicMemoryAgent(AgentInterface):
     ) -> AsyncIterator[Union[str, Dict[str, Any]]]:
         """Handle Claude interaction loop with tool support."""
         messages = initial_messages.copy()
-        current_turn_text = ""
-        pending_tool_calls = []
-        current_assistant_message_content = []
+        tool_round = 0
 
         while True:
-            stream = self._llm.chat_completion(messages, self._system, tools=tools)
-            pending_tool_calls.clear()
-            current_assistant_message_content.clear()
+            turn_text = ""
+            pending_tool_calls = []
+            assistant_content = []
 
-            async for event in stream:
-                if event["type"] == "text_delta":
-                    text = event["text"]
-                    current_turn_text += text
-                    yield text
-                    if (
-                        not current_assistant_message_content
-                        or current_assistant_message_content[-1]["type"] != "text"
-                    ):
-                        current_assistant_message_content.append(
-                            {"type": "text", "text": text}
-                        )
-                    else:
-                        current_assistant_message_content[-1]["text"] += text
-                elif event["type"] == "tool_use_complete":
-                    tool_call_data = event["data"]
-                    logger.info(
-                        f"Tool request: {tool_call_data['name']} (ID: {tool_call_data['id']})"
-                    )
-                    pending_tool_calls.append(tool_call_data)
-                    current_assistant_message_content.append(
-                        {
-                            "type": "tool_use",
-                            "id": tool_call_data["id"],
-                            "name": tool_call_data["name"],
-                            "input": tool_call_data["input"],
-                        }
-                    )
-                # elif event["type"] == "message_delta":
-                #     if event["data"]["delta"].get("stop_reason"):
-                #         stop_reason = event["data"]["delta"].get("stop_reason")
-                elif event["type"] == "message_stop":
-                    break
-                elif event["type"] == "error":
-                    logger.error(f"LLM API Error: {event['message']}")
-                    yield f"[Error from LLM: {event['message']}]"
-                    return
-
-            if pending_tool_calls:
-                filtered_assistant_content = [
-                    block
-                    for block in current_assistant_message_content
-                    if not (
-                        block.get("type") == "text"
-                        and not block.get("text", "").strip()
-                    )
-                ]
-
-                if filtered_assistant_content:
-                    messages.append(
-                        {"role": "assistant", "content": filtered_assistant_content}
-                    )
-                    assistant_text_for_memory = "".join(
-                        [
-                            c["text"]
-                            for c in filtered_assistant_content
-                            if c["type"] == "text"
-                        ]
-                    ).strip()
-                    if assistant_text_for_memory:
-                        self._add_message(assistant_text_for_memory, "assistant")
-
-                tool_results_for_llm = []
-                if not self._tool_executor:
-                    logger.error(
-                        "Claude Tool interaction requested but ToolExecutor is not available."
-                    )
-                    yield "[Error: ToolExecutor not configured]"
-                    return
-
-                tool_executor_iterator = self._tool_executor.execute_tools(
-                    tool_calls=pending_tool_calls,
-                    caller_mode="Claude",
-                )
-                try:
-                    while True:
-                        update = await anext(tool_executor_iterator)
-                        if update.get("type") == "final_tool_results":
-                            tool_results_for_llm = update.get("results", [])
-                            break
+            async with aclosing(
+                self._llm.chat_completion(messages, self._system, tools=tools)
+            ) as stream:
+                async for event in stream:
+                    if event["type"] == "text_delta":
+                        text = event["text"]
+                        turn_text += text
+                        yield text
+                        if (
+                            not assistant_content
+                            or assistant_content[-1]["type"] != "text"
+                        ):
+                            assistant_content.append({"type": "text", "text": text})
                         else:
-                            yield update
-                except StopAsyncIteration:
-                    logger.warning(
-                        "Tool executor finished without final results marker."
-                    )
+                            assistant_content[-1]["text"] += text
+                    elif event["type"] == "tool_use_complete":
+                        tool_call_data = event["data"]
+                        logger.info(
+                            f"Tool request: {tool_call_data['name']} (ID: {tool_call_data['id']})"
+                        )
+                        pending_tool_calls.append(tool_call_data)
+                        assistant_content.append(
+                            {
+                                "type": "tool_use",
+                                "id": tool_call_data["id"],
+                                "name": tool_call_data["name"],
+                                "input": tool_call_data["input"],
+                            }
+                        )
+                    elif event["type"] == "message_stop":
+                        break
+                    elif event["type"] == "error":
+                        logger.error(f"LLM API Error: {event['message']}")
+                        self.last_response_failed = True
+                        if turn_text:
+                            self._add_message(turn_text, "assistant")
+                        yield LLMErrorMessage(_LLM_ERROR_NOTICE)
+                        return
 
-                if tool_results_for_llm:
-                    messages.append({"role": "user", "content": tool_results_for_llm})
-
-                # stop_reason = None
-                continue
-            else:
-                if current_turn_text:
-                    self._add_message(current_turn_text, "assistant")
+            if turn_text.strip():
+                self._add_message(turn_text, "assistant")
+            if not pending_tool_calls:
                 return
+            if not self._tool_executor:
+                logger.error(
+                    "Claude Tool interaction requested but ToolExecutor is not available."
+                )
+                yield _NO_EXECUTOR_NOTICE
+                return
+
+            tool_round += 1
+            if tool_round > MAX_TOOL_ROUNDS + 1:
+                yield _TOOL_LIMIT_NOTICE
+                return
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": [
+                        block
+                        for block in assistant_content
+                        if block["type"] != "text" or block["text"].strip()
+                    ],
+                }
+            )
+            tool_results_for_llm = []
+            async for update in self._run_tools(
+                pending_tool_calls, "Claude", tool_round
+            ):
+                if update.get("type") == "final_tool_results":
+                    tool_results_for_llm = update.get("results", [])
+                else:
+                    yield update
+
+            if tool_results_for_llm:
+                messages.append({"role": "user", "content": tool_results_for_llm})
 
     async def _openai_tool_interaction_loop(
         self,
@@ -408,166 +452,118 @@ class BasicMemoryAgent(AgentInterface):
     ) -> AsyncIterator[Union[str, Dict[str, Any]]]:
         """Handle OpenAI interaction with tool support."""
         messages = initial_messages.copy()
-        current_turn_text = ""
-        pending_tool_calls: Union[List[ToolCallObject], List[Dict[str, Any]]] = []
-        current_system_prompt = self._system
+        tool_round = 0
 
         while True:
-            if self.prompt_mode_flag:
+            # A model without native tool support stays in prompt mode.
+            if getattr(self._llm, "support_tools", True) is False:
+                self.prompt_mode_flag = True
+            prompt_mode = self.prompt_mode_flag
+
+            system_prompt = self._system
+            tools_for_api = tools
+            if prompt_mode:
+                tools_for_api = None
                 if self._mcp_prompt_string:
-                    current_system_prompt = (
-                        f"{self._system}\n\n{self._mcp_prompt_string}"
-                    )
+                    system_prompt = f"{self._system}\n\n{self._mcp_prompt_string}"
                 else:
                     logger.warning("Prompt mode active but mcp_prompt_string is empty!")
-                    current_system_prompt = self._system
-                tools_for_api = None
-            else:
-                current_system_prompt = self._system
-                tools_for_api = tools
 
-            stream = self._llm.chat_completion(
-                messages, current_system_prompt, tools=tools_for_api
-            )
-            pending_tool_calls.clear()
-            current_turn_text = ""
-            assistant_message_for_api = None
-            detected_prompt_json = None
-            goto_next_while_iteration = False
+            self._json_detector.reset()
+            turn_text = ""
+            native_calls: List[ToolCallObject] = []
+            prompt_calls: List[Dict[str, Any]] = []
+            switch_to_prompt_mode = False
 
-            async for event in stream:
-                if self.prompt_mode_flag:
-                    if isinstance(event, str):
-                        current_turn_text += event
-                        if self._json_detector:
-                            potential_json = self._json_detector.process_chunk(event)
-                            if potential_json:
-                                try:
-                                    if isinstance(potential_json, list):
-                                        detected_prompt_json = potential_json
-                                    elif isinstance(potential_json, dict):
-                                        detected_prompt_json = [potential_json]
-
-                                    if detected_prompt_json:
-                                        break
-                                except Exception as e:
-                                    logger.error(f"Error parsing detected JSON: {e}")
-                                    if self._json_detector:
-                                        self._json_detector.reset()
-                                    yield f"[Error parsing tool JSON: {e}]"
-                                    goto_next_while_iteration = True
-                                    break
-                        yield event
-                else:
-                    if isinstance(event, str):
-                        current_turn_text += event
-                        yield event
-                    elif isinstance(event, list) and all(
-                        isinstance(tc, ToolCallObject) for tc in event
-                    ):
-                        pending_tool_calls = event
-                        assistant_message_for_api = {
-                            "role": "assistant",
-                            "content": current_turn_text if current_turn_text else None,
-                            "tool_calls": [tc.to_dict() for tc in pending_tool_calls],
-                        }
+            async with aclosing(
+                self._llm.chat_completion(messages, system_prompt, tools=tools_for_api)
+            ) as stream:
+                async for event in stream:
+                    if event == _NO_TOOL_SUPPORT:
+                        switch_to_prompt_mode = not prompt_mode
                         break
-                    elif event == "__API_NOT_SUPPORT_TOOLS__":
-                        logger.warning(
-                            f"LLM {getattr(self._llm, 'model', '')} has no native tool support. Switching to prompt mode."
-                        )
-                        self.prompt_mode_flag = True
-                        if self._tool_manager:
-                            self._tool_manager.disable()
-                        if self._json_detector:
-                            self._json_detector.reset()
-                        goto_next_while_iteration = True
-                        break
-            if goto_next_while_iteration:
-                continue
-
-            if detected_prompt_json:
-                logger.info("Processing tools detected via prompt mode JSON.")
-                self._add_message(current_turn_text, "assistant")
-
-                parsed_tools = self._tool_executor.process_tool_from_prompt_json(
-                    detected_prompt_json
-                )
-                if parsed_tools:
-                    tool_results_for_llm = []
-                    if not self._tool_executor:
-                        logger.error(
-                            "Prompt Tool interaction requested but ToolExecutor/MCPClient is not available."
-                        )
-                        yield "[Error: ToolExecutor/MCPClient not configured for prompt mode]"
-                        continue
-
-                    tool_executor_iterator = self._tool_executor.execute_tools(
-                        tool_calls=parsed_tools,
-                        caller_mode="Prompt",
-                    )
-                    try:
-                        while True:
-                            update = await anext(tool_executor_iterator)
-                            if update.get("type") == "final_tool_results":
-                                tool_results_for_llm = update.get("results", [])
+                    if isinstance(event, LLMErrorMessage):
+                        self.last_response_failed = True
+                        yield event
+                    elif isinstance(event, str):
+                        turn_text += event
+                        yield event
+                        if not prompt_mode:
+                            continue
+                        detected = self._json_detector.process_chunk(event)
+                        if detected and self._tool_executor:
+                            prompt_calls = (
+                                self._tool_executor.process_tool_from_prompt_json(
+                                    detected
+                                )
+                            )
+                            # Any other JSON is just part of the reply.
+                            if prompt_calls:
                                 break
-                            else:
-                                yield update
-                    except StopAsyncIteration:
-                        logger.warning(
-                            "Prompt mode tool executor finished without final results marker."
-                        )
+                    elif isinstance(event, list) and all(
+                        isinstance(call, ToolCallObject) for call in event
+                    ):
+                        native_calls = event
+                        break
 
-                    if tool_results_for_llm:
-                        result_strings = [
-                            res.get("content", "Error: Malformed result")
-                            for res in tool_results_for_llm
-                        ]
-                        combined_results_str = "\n".join(result_strings)
-                        messages.append(
-                            {"role": "user", "content": combined_results_str}
-                        )
-                continue
-
-            elif pending_tool_calls and assistant_message_for_api:
-                messages.append(assistant_message_for_api)
-                if current_turn_text:
-                    self._add_message(current_turn_text, "assistant")
-
-                tool_results_for_llm = []
-                if not self._tool_executor:
-                    logger.error(
-                        "OpenAI Tool interaction requested but ToolExecutor/MCPClient is not available."
-                    )
-                    yield "[Error: ToolExecutor/MCPClient not configured for OpenAI mode]"
-                    continue
-
-                tool_executor_iterator = self._tool_executor.execute_tools(
-                    tool_calls=pending_tool_calls,
-                    caller_mode="OpenAI",
+            if switch_to_prompt_mode:
+                logger.warning(
+                    f"LLM {getattr(self._llm, 'model', '')} has no native tool support. Switching to prompt mode."
                 )
-                try:
-                    while True:
-                        update = await anext(tool_executor_iterator)
-                        if update.get("type") == "final_tool_results":
-                            tool_results_for_llm = update.get("results", [])
-                            break
-                        else:
-                            yield update
-                except StopAsyncIteration:
-                    logger.warning(
-                        "OpenAI tool executor finished without final results marker."
-                    )
-
-                if tool_results_for_llm:
-                    messages.extend(tool_results_for_llm)
+                self.prompt_mode_flag = True
                 continue
 
-            else:
-                if current_turn_text:
-                    self._add_message(current_turn_text, "assistant")
+            if turn_text:
+                self._add_message(turn_text, "assistant")
+            tool_calls = prompt_calls or native_calls
+            if not tool_calls:
                 return
+            if not self._tool_executor:
+                logger.error(
+                    "OpenAI Tool interaction requested but ToolExecutor/MCPClient is not available."
+                )
+                yield _NO_EXECUTOR_NOTICE
+                return
+
+            tool_round += 1
+            if tool_round > MAX_TOOL_ROUNDS + 1:
+                yield _TOOL_LIMIT_NOTICE
+                return
+
+            if prompt_calls:
+                messages.append({"role": "assistant", "content": turn_text})
+            else:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": turn_text if turn_text else None,
+                        "tool_calls": [call.to_dict() for call in native_calls],
+                    }
+                )
+
+            tool_results_for_llm = []
+            async for update in self._run_tools(
+                tool_calls, "Prompt" if prompt_calls else "OpenAI", tool_round
+            ):
+                if update.get("type") == "final_tool_results":
+                    tool_results_for_llm = update.get("results", [])
+                else:
+                    yield update
+
+            if not tool_results_for_llm:
+                continue
+            if prompt_calls:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "\n".join(
+                            result.get("content", "Error: Malformed result")
+                            for result in tool_results_for_llm
+                        ),
+                    }
+                )
+            else:
+                messages.extend(tool_results_for_llm)
 
     def _chat_function_factory(
         self,
@@ -587,7 +583,8 @@ class BasicMemoryAgent(AgentInterface):
         ) -> AsyncIterator[Union[str, Dict[str, Any]]]:
             """Process chat with memory and tools."""
             self.reset_interrupt()
-            self.prompt_mode_flag = False
+            self._turn_replies = []
+            self.last_response_failed = False
 
             messages = self._to_messages(input_data)
             tools = None
@@ -634,19 +631,26 @@ class BasicMemoryAgent(AgentInterface):
                 return
             else:
                 logger.info("Starting simple chat completion.")
-                token_stream = self._llm.chat_completion(messages, self._system)
                 complete_response = ""
-                async for event in token_stream:
-                    text_chunk = ""
-                    if isinstance(event, dict) and event.get("type") == "text_delta":
-                        text_chunk = event.get("text", "")
-                    elif isinstance(event, str):
-                        text_chunk = event
-                    else:
-                        continue
-                    if text_chunk:
-                        yield text_chunk
-                        complete_response += text_chunk
+                async with aclosing(
+                    self._llm.chat_completion(messages, self._system)
+                ) as token_stream:
+                    async for event in token_stream:
+                        if isinstance(event, LLMErrorMessage):
+                            self.last_response_failed = True
+                            yield event
+                            continue
+                        text_chunk = ""
+                        if (
+                            isinstance(event, dict)
+                            and event.get("type") == "text_delta"
+                        ):
+                            text_chunk = event.get("text", "")
+                        elif isinstance(event, str):
+                            text_chunk = event
+                        if text_chunk:
+                            yield text_chunk
+                            complete_response += text_chunk
                 if complete_response:
                     self._add_message(complete_response, "assistant")
 
@@ -663,6 +667,8 @@ class BasicMemoryAgent(AgentInterface):
 
     async def close(self) -> None:
         """Close resources owned by the underlying stateless LLM when supported."""
+        if not self._owns_llm:
+            return
         close = getattr(self._llm, "close", None) or getattr(self._llm, "aclose", None)
         if close is not None:
             await close()
@@ -690,7 +696,14 @@ class BasicMemoryAgent(AgentInterface):
             group_context = prompt_loader.load_util(prompt_name).format(
                 human_name=human_name, other_ais=other_ais
             )
-            self._memory.append({"role": "user", "content": group_context})
+            # Replace the prompt of an earlier group chat instead of stacking.
+            self._memory = [
+                message
+                for message in self._memory
+                if message is not self._group_context
+            ]
+            self._group_context = {"role": "user", "content": group_context}
+            self._memory.append(self._group_context)
         except FileNotFoundError:
             logger.error(f"Group conversation prompt file not found: {prompt_name}")
         except KeyError as e:

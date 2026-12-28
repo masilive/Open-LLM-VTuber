@@ -1,5 +1,6 @@
 """Constructs prompts for servers and tools, formats tool information for OpenAI API."""
 
+from copy import deepcopy
 from typing import Dict, Optional, List, Tuple, Any
 from loguru import logger
 
@@ -64,17 +65,11 @@ class ToolAdapter:
                     logger.error(
                         f"MC: Failed to get info for server '{server_name}': {e}"
                     )
-                    if (
-                        server_name not in servers_info
-                    ):  # Ensure entry exists even on error
-                        servers_info[server_name] = {}
                     continue  # Continue to next server
                 except Exception as e:
                     logger.error(
                         f"MC: Unexpected error for server '{server_name}': {e}"
                     )
-                    if server_name not in servers_info:
-                        servers_info[server_name] = {}
                     continue  # Continue to next server
 
         logger.debug(
@@ -109,7 +104,9 @@ class ToolAdapter:
             for tool_name, tool_info in tools.items():
                 prompt_content += f"        {tool_name}:\n"
                 # Ensure description is handled correctly (might be None)
-                description = tool_info.get("description", "No description available.")
+                description = (
+                    tool_info.get("description") or "No description available."
+                )
                 prompt_content += f"            Description: {description}\n"
                 parameters = tool_info.get("parameters", {})
                 if parameters:
@@ -154,37 +151,22 @@ class ToolAdapter:
                 logger.warning(f"MC: Skipping invalid tool format for '{tool_name}'")
                 continue
 
-            input_schema = data_object.input_schema
-            properties: Dict[str, Dict[str, str]] = input_schema.get("properties", {})
             tool_description = data_object.description or "No description provided."
-            required_params = input_schema.get("required", [])
 
-            # Format for OpenAI
-            openai_function_params = {
-                "type": "object",
-                "properties": {},
-                "required": required_params,
-                "additionalProperties": False,  # Disallow extra properties
-            }
-            for param_name, param_info in properties.items():
-                param_schema = {
-                    "type": param_info.get("type", "string"),
-                    "description": param_info.get("description")
-                    or param_info.get("title", "No description provided."),
-                }
-                # Add enum if present
-                if "enum" in param_info:
-                    param_schema["enum"] = param_info["enum"]
-                # Handle array type correctly
-                if param_schema["type"] == "array" and "items" in param_info:
-                    param_schema["items"] = param_info["items"]
-                elif param_schema["type"] == "array" and "items" not in param_info:
-                    logger.warning(
-                        f"MC: Array parameter '{param_name}' in tool '{tool_name}' is missing 'items' definition. Assuming items are strings."
-                    )
-                    param_schema["items"] = {"type": "string"}  # Default or log warning
+            # The server's JSON schema is passed through so that nested objects,
+            # unions and "$ref"/"$defs" keep their meaning.
+            claude_input_schema = deepcopy(data_object.input_schema)
+            claude_input_schema["type"] = "object"
+            claude_input_schema.setdefault("properties", {})
+            claude_input_schema.setdefault("required", [])
 
-                openai_function_params["properties"][param_name] = param_schema
+            # OpenAI additionally rejects arrays without "items".
+            openai_function_params = deepcopy(claude_input_schema)
+            openai_function_params.setdefault("additionalProperties", False)
+            for param_name, param_schema in openai_function_params[
+                "properties"
+            ].items():
+                self._complete_param_schema(tool_name, param_name, param_schema)
 
             openai_tools.append(
                 {
@@ -197,12 +179,6 @@ class ToolAdapter:
                 }
             )
 
-            # Format for Claude
-            claude_input_schema = {
-                "type": "object",
-                "properties": properties,
-                "required": required_params,
-            }
             claude_tools.append(
                 {
                     "name": tool_name,
@@ -216,10 +192,44 @@ class ToolAdapter:
         )
         return openai_tools, claude_tools
 
-    async def get_tools(
+    @staticmethod
+    def _complete_param_schema(
+        tool_name: str, param_name: str, param_schema: Dict[str, Any]
+    ) -> None:
+        """Fill in what a top-level parameter schema is missing, in place.
+
+        Args:
+            tool_name: Tool the parameter belongs to.
+            param_name: Name of the parameter.
+            param_schema: JSON schema of the parameter.
+        """
+        composite_keys = ("type", "anyOf", "oneOf", "allOf", "$ref", "enum")
+        if not any(key in param_schema for key in composite_keys):
+            param_schema["type"] = "string"
+        if not param_schema.get("description"):
+            param_schema["description"] = param_schema.get(
+                "title", "No description provided."
+            )
+        if param_schema.get("type") == "array" and "items" not in param_schema:
+            logger.warning(
+                f"MC: Array parameter '{param_name}' in tool '{tool_name}' is missing 'items' definition. Assuming items are strings."
+            )
+            param_schema["items"] = {"type": "string"}
+
+    async def get_tool_bundle(
         self, enabled_servers: List[str]
-    ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Run the dynamic fetching and formatting process."""
+    ) -> Tuple[
+        str, List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, FormattedTool]
+    ]:
+        """Discover tools once, starting each server a single time.
+
+        Args:
+            enabled_servers: Names of the MCP servers to query.
+
+        Returns:
+            The MCP prompt string, the OpenAI tools, the Claude tools and the raw
+            tool definitions keyed by tool name.
+        """
         logger.info(
             f"MC: Running dynamic tool construction for servers: {enabled_servers}"
         )
@@ -229,4 +239,10 @@ class ToolAdapter:
         mcp_prompt_string = self.construct_mcp_prompt_string(servers_info)
         openai_tools, claude_tools = self.format_tools_for_api(formatted_tools_dict)
         logger.info("MC: Dynamic tool construction complete.")
-        return mcp_prompt_string, openai_tools, claude_tools
+        return mcp_prompt_string, openai_tools, claude_tools, formatted_tools_dict
+
+    async def get_tools(
+        self, enabled_servers: List[str]
+    ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Run the dynamic fetching and formatting process."""
+        return (await self.get_tool_bundle(enabled_servers))[:3]

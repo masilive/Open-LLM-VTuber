@@ -16,7 +16,6 @@ class StreamJSONDetector:
 
     def __init__(self) -> None:
         """Initialize an empty streaming detector."""
-        self.buffer = ""
         self.potential_jsons = []
         self.completed_jsons = []
         self.processed_ranges = []
@@ -24,6 +23,12 @@ class StreamJSONDetector:
         self._depth = 0
         self._in_string = False
         self._escaped = False
+        self._expect_key = False
+
+    @property
+    def buffer(self) -> str:
+        """Text of the object that is still incomplete."""
+        return "".join(self._fragment)
 
     def process_chunk(self, chunk: str) -> list[dict[str, Any]]:
         """Process one text chunk and return newly completed JSON objects.
@@ -41,6 +46,18 @@ class StreamJSONDetector:
                     self._start_candidate(char)
                 continue
 
+            if self._expect_key and not char.isspace():
+                self._expect_key = False
+                if char not in '"}':
+                    # A JSON object opens with a key or closes at once, so this
+                    # brace was ordinary text (":{" for example). Dropping it
+                    # keeps a later tool call detectable.
+                    self._fragment = []
+                    self._depth = 0
+                    if char == "{":
+                        self._start_candidate(char)
+                    continue
+
             self._fragment.append(char)
             self._update_candidate_state(char)
             if self._depth == 0:
@@ -48,7 +65,6 @@ class StreamJSONDetector:
                 if parsed is not None:
                     new_jsons.append(parsed)
 
-        self.buffer = "".join(self._fragment)
         return new_jsons
 
     def _start_candidate(self, char: str) -> None:
@@ -61,6 +77,7 @@ class StreamJSONDetector:
         self._depth = 1
         self._in_string = False
         self._escaped = False
+        self._expect_key = True
 
     def _update_candidate_state(self, char: str) -> None:
         """Update JSON depth and string state for one character.
@@ -121,7 +138,6 @@ class StreamJSONDetector:
 
     def reset(self) -> None:
         """Reset detector state before processing a new stream."""
-        self.buffer = ""
         self.potential_jsons = []
         self.completed_jsons = []
         self.processed_ranges = []
@@ -129,24 +145,4 @@ class StreamJSONDetector:
         self._depth = 0
         self._in_string = False
         self._escaped = False
-
-
-# Usage example
-if __name__ == "__main__":
-    test_chunks = [
-        "This is some plain text ",
-        "Here comes JSON: {",
-        '"name": "test", "values": [1, 2, ',
-        '3]} This is text after JSON {"another": "json", ',
-        '"nested": {"key": "value"}}',
-    ]
-
-    detector = StreamJSONDetector()
-
-    for i, chunk in enumerate(test_chunks):
-        logger.info(f"Processing chunk {i + 1}: {chunk}")
-        new_jsons = detector.process_chunk(chunk)
-        if new_jsons:
-            logger.info(f"Complete JSON found in this chunk: {new_jsons}")
-
-    logger.info(f"All detected JSONs: {detector.get_all_jsons()}")
+        self._expect_key = False

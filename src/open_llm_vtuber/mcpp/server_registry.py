@@ -3,6 +3,7 @@
 import shutil
 import json
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Dict, Optional, Union, Any
 from loguru import logger
@@ -86,9 +87,29 @@ class ServerRegistry:
                 args=server_details["args"],
                 env=server_details.get("env", None),
                 cwd=server_details.get("cwd", None),
-                timeout=server_details.get("timeout", None),
+                timeout=self._parse_timeout(server_name, server_details.get("timeout")),
             )
             logger.debug(f"MCPSR: Loaded server: '{server_name}'.")
+
+    @staticmethod
+    def _parse_timeout(server_name: str, timeout: Any) -> Optional[timedelta]:
+        """Convert a configured timeout in seconds into a ``timedelta``.
+
+        Args:
+            server_name: Server the value belongs to, used in the warning.
+            timeout: Raw value from the JSON config.
+
+        Returns:
+            The timeout, or ``None`` to use the client's default.
+        """
+        if timeout is None:
+            return None
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            return timedelta(seconds=timeout)
+        logger.warning(
+            f"MCPSR: Ignoring invalid timeout for '{server_name}': {timeout!r}"
+        )
+        return None
 
     def remove_server(self, server_name: str) -> None:
         """Remove a server from the available servers."""
