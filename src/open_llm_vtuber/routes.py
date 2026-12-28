@@ -18,6 +18,7 @@ from .proxy_handler import ProxyHandler
 from .security import OriginPolicy
 
 MAX_ASR_UPLOAD_BYTES = 25 * 1024 * 1024
+INLINE_DECODE_BYTES = 1024 * 1024
 MAX_TTS_TEXT_CHARS = 5000
 MAX_TTS_FILES = 100
 ASR_SAMPLE_RATE = 16000
@@ -49,9 +50,11 @@ def decode_wav(contents: bytes) -> np.ndarray:
     if width != 2 or channels < 1 or rate < 1:
         raise ValueError("Please ensure the file is 16-bit PCM WAV format")
 
-    usable = len(frames) - len(frames) % (width * channels)
-    samples = np.frombuffer(frames[:usable], dtype=np.int16).astype(np.float32)
-    samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
+    count = len(frames) // (width * channels) * channels
+    samples = np.frombuffer(frames, dtype=np.int16, count=count).astype(np.float32)
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    samples /= 32768.0
     if samples.size == 0:
         raise ValueError("Empty audio data")
     if rate != ASR_SAMPLE_RATE:
@@ -61,7 +64,7 @@ def decode_wav(contents: bytes) -> np.ndarray:
             np.arange(samples.size),
             samples,
         )
-    return samples.astype(np.float32)
+    return samples.astype(np.float32, copy=False)
 
 
 def split_tts_sentences(text: str) -> list[str]:
@@ -260,7 +263,11 @@ def init_webtool_routes(
             if len(contents) > MAX_ASR_UPLOAD_BYTES:
                 return JSONResponse({"error": "Audio file too large"}, status_code=413)
 
-            audio_array = await asyncio.to_thread(decode_wav, contents)
+            # A thread hop costs more than decoding a short clip.
+            if len(contents) <= INLINE_DECODE_BYTES:
+                audio_array = decode_wav(contents)
+            else:
+                audio_array = await asyncio.to_thread(decode_wav, contents)
             text = await default_context_cache.asr_engine.async_transcribe_np(
                 audio_array
             )

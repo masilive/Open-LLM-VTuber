@@ -80,6 +80,11 @@ def test_asr_endpoint(client, server, monkeypatch) -> None:
     assert _upload(client, _wav()).json() == {"text": FAKE_TRANSCRIPT}
     assert _upload(client, _wav(), headers=FOREIGN).status_code == 403
     assert _upload(client, b"junk").status_code == 400
+    # Long clips are decoded off the event loop, with the same result.
+    monkeypatch.setattr(routes, "INLINE_DECODE_BYTES", 10)
+    assert _upload(client, _wav()).json() == {"text": FAKE_TRANSCRIPT}
+    assert _upload(client, b"not a wav at all, but long").status_code == 400
+    monkeypatch.undo()
 
     monkeypatch.setattr(routes, "MAX_ASR_UPLOAD_BYTES", 10)
     assert _upload(client, _wav()).status_code == 413
