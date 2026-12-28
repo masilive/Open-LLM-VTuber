@@ -27,8 +27,7 @@ class TTSEngine(TTSInterface):
         self.file_extension = "wav"
         self.new_audio_dir = "cache"
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
     def generate_audio(self, text, file_name_no_ext=None):
         """
@@ -56,13 +55,6 @@ class TTSEngine(TTSInterface):
 
         end_time = time.time()
         execution_time = end_time - start_time
-        logger.info(
-            "Execution time:",
-            execution_time,
-            "seconds",
-            "\n",
-            execution_time / 60,
-            "minutes",
-        )
+        logger.info(f"Bark execution time: {execution_time:.2f} seconds")
 
         return file_name

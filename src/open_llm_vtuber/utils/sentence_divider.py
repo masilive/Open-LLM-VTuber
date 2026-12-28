@@ -47,6 +47,13 @@ ABBREVIATIONS = [
 
 _LANGUAGE_UNSET = object()
 
+# A run such as "..." or "?!" ends one sentence, not several.
+_END_PUNCTUATION_RUN = re.compile(
+    "["
+    + "".join(re.escape(char) for char in sorted(set("".join(END_PUNCTUATIONS))))
+    + "]+"
+)
+
 # Set of languages directly supported by pysbd
 SUPPORTED_LANGUAGES = {
     "am",
@@ -108,17 +115,46 @@ def is_complete_sentence(text: str) -> bool:
     return any(text.endswith(punct) for punct in END_PUNCTUATIONS)
 
 
+def _find_comma(text: str) -> int:
+    """
+    Find the comma at which a sentence may be split.
+
+    A comma between digits ("1,000") is part of a number. So is a comma that
+    follows a digit at the very end of a streamed buffer, because the rest of the
+    number may not have arrived yet.
+
+    Args:
+        text: Text to search
+
+    Returns:
+        int: Index of the comma, or -1 when there is none
+    """
+    for comma in COMMAS:
+        index = text.find(comma)
+        while index != -1:
+            following = text[index + 1 : index + 2]
+            in_number = (
+                index > 0
+                and text[index - 1].isdigit()
+                and (not following or following.isdigit())
+            )
+            if not in_number:
+                return index
+            index = text.find(comma, index + 1)
+    return -1
+
+
 def contains_comma(text: str) -> bool:
     """
-    Check if text contains any comma.
+    Check if text contains a comma that can split a sentence.
 
     Args:
         text: Text to check
 
     Returns:
-        bool: Whether the text contains a comma
+        bool: Whether the text contains such a comma
     """
-    return any(comma in text for comma in COMMAS)
+    return _find_comma(text) != -1
 
 
 def comma_splitter(text: str) -> Tuple[str, str]:
@@ -130,17 +166,18 @@ def comma_splitter(text: str) -> Tuple[str, str]:
         text: Text to split
 
     Returns:
-        Tuple[str, str]: (split text with comma, remaining text)
+        Tuple[str, str]: (split text with comma, remaining text). Trailing
+        whitespace of the remainder is kept so that the next streamed chunk is
+        not glued to its last word.
     """
     if not text:
         return [], ""
 
-    for comma in COMMAS:
-        if comma in text:
-            split_text = text.split(comma, 1)
-            # Return first part with the comma
-            return split_text[0].strip() + comma, split_text[1].strip()
-    return text, ""
+    index = _find_comma(text)
+    if index == -1:
+        return text, ""
+    # Return first part with the comma
+    return text[:index].strip() + text[index], text[index + 1 :].lstrip()
 
 
 def has_punctuation(text: str) -> bool:
@@ -187,29 +224,43 @@ def segment_text_by_regex(text: str) -> Tuple[List[str], str]:
         return [], ""
 
     complete_sentences = []
-    remaining_text = text.strip()
+    start = 0
+    for match in _END_PUNCTUATION_RUN.finditer(text):
+        end = match.end()
+        potential_sentence = text[start:end].strip()
 
-    # Create pattern for matching sentences ending with any end punctuation
-    escaped_punctuations = [re.escape(p) for p in END_PUNCTUATIONS]
-    pattern = r"(.*?(?:[" + "|".join(escaped_punctuations) + r"]))"
-
-    while remaining_text:
-        match = re.search(pattern, remaining_text)
-        if not match:
-            break
-
-        end_pos = match.end(1)
-        potential_sentence = remaining_text[:end_pos].strip()
-
-        # Skip if sentence ends with abbreviation
+        # A period after an abbreviation or inside a number does not end the
+        # sentence: keep reading up to the next punctuation mark.
         if any(potential_sentence.endswith(abbrev) for abbrev in ABBREVIATIONS):
-            remaining_text = remaining_text[end_pos:].lstrip()
+            continue
+        if match.group() == "." and _is_decimal_point(text, match.start()):
             continue
 
         complete_sentences.append(potential_sentence)
-        remaining_text = remaining_text[end_pos:].lstrip()
+        start = end
 
-    return complete_sentences, remaining_text
+    # Trailing whitespace is kept: the next streamed chunk is appended to it.
+    return complete_sentences, text[start:].lstrip()
+
+
+def _is_decimal_point(text: str, index: int) -> bool:
+    """
+    Check whether the period at ``index`` belongs to a number.
+
+    A period after a digit at the very end of the text counts too, because more
+    digits may still be streaming in; the final flush emits it otherwise.
+
+    Args:
+        text: Text containing the period
+        index: Position of the period
+
+    Returns:
+        bool: Whether the period must not end a sentence
+    """
+    if index == 0 or not text[index - 1].isdigit():
+        return False
+    following = text[index + 1 : index + 2]
+    return not following or following.isdigit()
 
 
 def _segment_text_with_pysbd_language(
@@ -239,11 +290,13 @@ def _segment_text_with_pysbd_language(
             complete_sentences.append(sentence)
 
     last_sentence = sentences[-1].strip()
-    if is_complete_sentence(last_sentence):
+    awaits_digits = text.endswith(".") and _is_decimal_point(text, len(text) - 1)
+    if is_complete_sentence(last_sentence) and not awaits_digits:
         complete_sentences.append(last_sentence)
         remaining = ""
     else:
-        remaining = last_sentence
+        # Keep the trailing whitespace for the next streamed chunk.
+        remaining = last_sentence + text[len(text.rstrip()) :]
 
     logger.debug(f"Processed sentences: {complete_sentences}, Remaining: {remaining}")
     return complete_sentences, remaining
@@ -323,6 +376,7 @@ class SentenceDivider:
         self._is_first_sentence = True
         self._buffer = ""
         self._detected_language = _LANGUAGE_UNSET
+        self._full_response = []
         # Replace active_tags dict with a stack to handle nesting
         self._tag_stack = []
 
@@ -344,68 +398,54 @@ class SentenceDivider:
         """
         return self._tag_stack[-1] if self._tag_stack else None
 
-    def _extract_tag(self, text: str) -> Tuple[Optional[TagInfo], str]:
+    def _find_tag(self, text: str) -> Optional[Tuple[int, str, str, TagState]]:
         """
-        Extract the first tag from text if present.
-        Handles nested tags by maintaining a tag stack.
+        Find the first tag in the text.
 
         Args:
             text: Text to check for tags
 
         Returns:
-            Tuple of (TagInfo if tag found else None, remaining text)
+            (position, tag name, matched literal, tag state), or None
         """
-        # Find the first occurrence of any tag
-        first_tag = None
-        first_pos = len(text)
-        tag_type = None
-        matched_tag = None
-
-        # Check for self-closing tags
+        found = None
         for tag in self.valid_tags:
-            pattern = f"<{tag}/>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.SELF_CLOSING
-                matched_tag = tag
+            for literal, state in (
+                (f"<{tag}/>", TagState.SELF_CLOSING),
+                (f"<{tag}>", TagState.START),
+                (f"</{tag}>", TagState.END),
+            ):
+                position = text.find(literal)
+                if position != -1 and (found is None or position < found[0]):
+                    found = (position, tag, literal, state)
+        return found
 
-        # Check for opening tags
-        for tag in self.valid_tags:
-            pattern = f"<{tag}>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.START
-                matched_tag = tag
+    def _apply_tag(self, name: str, state: TagState) -> None:
+        """
+        Track nesting for a tag that has been consumed.
 
-        # Check for closing tags
-        for tag in self.valid_tags:
-            pattern = f"</{tag}>"
-            match = re.search(pattern, text)
-            if match and match.start() < first_pos:
-                first_pos = match.start()
-                first_tag = match
-                tag_type = TagState.END
-                matched_tag = tag
-
-        if not first_tag:
-            return None, text
-
-        # Handle the found tag
-        if tag_type == TagState.START:
+        Args:
+            name: Tag name
+            state: Whether the tag opens, closes or is self-closing
+        """
+        if state == TagState.START:
             # Push new tag onto stack
-            self._tag_stack.append(TagInfo(matched_tag, TagState.START))
-        elif tag_type == TagState.END:
+            self._tag_stack.append(TagInfo(name, TagState.START))
+        elif state == TagState.END:
             # Verify matching tags
-            if not self._tag_stack or self._tag_stack[-1].name != matched_tag:
-                logger.warning(f"Mismatched closing tag: {matched_tag}")
+            if not self._tag_stack or self._tag_stack[-1].name != name:
+                logger.warning(f"Mismatched closing tag: {name}")
             else:
                 self._tag_stack.pop()
 
-        return (TagInfo(matched_tag, tag_type), text[first_tag.end() :].lstrip())
+    def _sentences(self, texts: List[str]) -> List[SentenceWithTags]:
+        """Wrap the non-blank texts with the currently active tags."""
+        tags = self._get_current_tags() or [TagInfo("", TagState.NONE)]
+        return [
+            SentenceWithTags(text=text.strip(), tags=tags)
+            for text in texts
+            if text.strip()
+        ]
 
     async def _process_buffer(self) -> AsyncIterator[SentenceWithTags]:
         """
@@ -413,133 +453,60 @@ class SentenceDivider:
         This is now an async generator.
         It consumes processed parts from self._buffer.
         """
-        processed_something = True  # Flag to loop until no more processing can be done
-        while processed_something:
-            processed_something = False
-            original_buffer_len = len(self._buffer)
+        while self._buffer.strip():
+            tag = self._find_tag(self._buffer)
+            if tag:
+                position, name, literal, state = tag
+                before = self._buffer[:position]
+                if before.strip():
+                    # The tag is a boundary, so everything before it is emitted,
+                    # including a trailing part without end punctuation.
+                    complete, rest = [], before
+                    if contains_end_punctuation(before):
+                        complete, rest = self._segment_text(before)
+                    for sentence in self._sentences([*complete, rest]):
+                        yield sentence
+                    self._buffer = self._buffer[position:]
+                    continue
+                # Yield the tag itself, represented as a SentenceWithTags
+                self._apply_tag(name, state)
+                self._buffer = self._buffer[position + len(literal) :].lstrip()
+                yield SentenceWithTags(text=literal, tags=[TagInfo(name, state)])
+                continue
 
-            if not self._buffer.strip():
-                break
+            # Handle first sentence with comma if enabled
+            if (
+                self._is_first_sentence
+                and self.faster_first_response
+                and contains_comma(self._buffer)
+            ):
+                sentence, remaining = comma_splitter(self._buffer)
+                self._buffer = remaining
+                self._is_first_sentence = False
+                for part in self._sentences([sentence]):
+                    yield part
+                continue
 
-            # Find the next tag position
-            next_tag_pos = len(self._buffer)
-            tag_pattern_found = None
-            for tag in self.valid_tags:
-                patterns = [f"<{tag}>", f"</{tag}>", f"<{tag}/>"]
-                for pattern in patterns:
-                    pos = self._buffer.find(pattern)
-                    if pos != -1 and pos < next_tag_pos:
-                        next_tag_pos = pos
-                        tag_pattern_found = pattern  # Store the found pattern
-
-            if next_tag_pos == 0:
-                # Tag is at the start of buffer
-                tag_info, remaining = self._extract_tag(self._buffer)
-                if tag_info:
-                    processed_text = self._buffer[
-                        : len(self._buffer) - len(remaining)
-                    ].strip()
-                    # Yield the tag itself, represented as a SentenceWithTags
-                    yield SentenceWithTags(text=processed_text, tags=[tag_info])
+            # Process normal sentences based on end punctuation
+            if contains_end_punctuation(self._buffer):
+                sentences, remaining = self._segment_text(self._buffer)
+                if sentences:  # Only process if segmentation yielded sentences
                     self._buffer = remaining
-                    processed_something = True
-                    continue  # Restart processing loop for the remaining buffer
+                    self._is_first_sentence = False
+                    for part in self._sentences(sentences):
+                        yield part
+                    continue
 
-            elif next_tag_pos < len(self._buffer):
-                # Tag is in the middle - process text before tag first
-                text_before_tag = self._buffer[:next_tag_pos]
-                current_tags = self._get_current_tags()
-                processed_segment = ""
-
-                # Process complete sentences in text before tag
-                if contains_end_punctuation(text_before_tag):
-                    sentences, remaining_before = self._segment_text(text_before_tag)
-                    for sentence in sentences:
-                        if sentence.strip():
-                            yield SentenceWithTags(
-                                text=sentence.strip(),
-                                tags=current_tags or [TagInfo("", TagState.NONE)],
-                            )
-                    # The part consumed includes sentences + what's left before the tag
-                    processed_segment = text_before_tag
-                    self._buffer = self._buffer[len(processed_segment) :]
-                    processed_something = True
-                    continue  # Restart processing loop
-
-                elif text_before_tag.strip() and tag_pattern_found:
-                    # No sentence end, but content exists AND we found a tag pattern after it.
-                    # We can yield this segment because the tag provides a boundary.
-                    yield SentenceWithTags(
-                        text=text_before_tag.strip(),
-                        tags=current_tags or [TagInfo("", TagState.NONE)],
-                    )
-                    self._buffer = self._buffer[len(text_before_tag) :]
-                    processed_something = True
-                    continue  # Restart processing loop
-                # --- If no tag found after text_before_tag, we wait for more input or end punctuation ---
-
-                # Process the tag itself if we haven't continued
-                tag_info, remaining_after_tag = self._extract_tag(self._buffer)
-                if tag_info:
-                    processed_tag_text = self._buffer[
-                        : len(self._buffer) - len(remaining_after_tag)
-                    ].strip()
-                    yield SentenceWithTags(text=processed_tag_text, tags=[tag_info])
-                    self._buffer = remaining_after_tag
-                    processed_something = True
-                    continue  # Restart processing loop
-
-            # No tags found or tag is not at the beginning/middle of processable segment
-            # Process normal text if buffer has changed or punctuation exists
-            if original_buffer_len > 0:
-                current_tags = self._get_current_tags()
-
-                # Handle first sentence with comma if enabled
-                if (
-                    self._is_first_sentence
-                    and self.faster_first_response
-                    and contains_comma(self._buffer)
-                ):
-                    sentence, remaining = comma_splitter(self._buffer)
-                    if sentence.strip():
-                        yield SentenceWithTags(
-                            text=sentence.strip(),
-                            tags=current_tags or [TagInfo("", TagState.NONE)],
-                        )
-                        self._buffer = remaining
-                        self._is_first_sentence = False
-                        processed_something = True
-                        continue  # Restart processing loop
-
-                # Process normal sentences based on end punctuation
-                if contains_end_punctuation(self._buffer):
-                    sentences, remaining = self._segment_text(self._buffer)
-                    if sentences:  # Only process if segmentation yielded sentences
-                        self._buffer = remaining
-                        self._is_first_sentence = False
-                        processed_something = True
-                        for sentence in sentences:
-                            if sentence.strip():
-                                yield SentenceWithTags(
-                                    text=sentence.strip(),
-                                    tags=current_tags or [TagInfo("", TagState.NONE)],
-                                )
-                        continue  # Restart processing loop
-
-            # If we reached here without processing anything, break the loop
-            if not processed_something:
-                break
+            # Nothing can be completed until more text arrives
+            break
 
     async def _flush_buffer(self) -> AsyncIterator[SentenceWithTags]:
         """
-        Process and yield all remaining content in the buffer at the end of the stream.
-        """
-        logger.debug(f"Flushing remaining buffer: '{self._buffer}'")
-        # First, run _process_buffer to yield any standard sentences/tags
-        async for sentence in self._process_buffer():
-            yield sentence
+        Yield what is left once no more text will be appended to the buffer.
 
-        # After processing standard structures, if anything is left, yield it as a final fragment
+        Complete sentences and tags have already been emitted by
+        ``_process_buffer``, so the rest is one final fragment.
+        """
         if self._buffer.strip():
             logger.debug(
                 f"Yielding final fragment from buffer: '{self._buffer.strip()}'"
@@ -569,8 +536,9 @@ class SentenceDivider:
 
         async for item in segment_stream:
             if isinstance(item, dict):
-                # Before yielding the dict, process and yield any complete sentences formed so far
-                async for sentence in self._process_buffer():
+                # A tool event separates two replies: emit all the text before it
+                # so that it is not glued to the text that follows.
+                async for sentence in self._flush_buffer():
                     self._full_response.append(
                         sentence.text
                     )  # Track for complete response

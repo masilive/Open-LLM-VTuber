@@ -31,8 +31,7 @@ class TTSEngine(TTSInterface):
         self.file_extension = "wav"
         self.new_audio_dir = "cache"
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
     def generate_audio(self, text, file_name_no_ext=None):
         """
@@ -47,27 +46,25 @@ class TTSEngine(TTSInterface):
         str: the path to the generated audio file
 
         """
+        file_name = self.generate_cache_file_name(file_name_no_ext, self.file_extension)
+
         try:
-            file_name = self.generate_cache_file_name(
-                file_name_no_ext, self.file_extension
-            )
-
-            # Default accent
-            self.model.tts_to_file(
-                text, self.speaker_id, f"{file_name}", speed=self.speed
-            )
-
-            return file_name
+            self._synthesize(text, file_name)
         except LookupError:
+            # NLTK data is missing: fetch it once over a verified connection.
             import nltk
-            import ssl
 
-            try:
-                _create_unverified_https_context = ssl._create_unverified_context
-            except AttributeError:
-                pass
-            else:
-                ssl._create_default_https_context = _create_unverified_https_context
+            if not nltk.download("averaged_perceptron_tagger_eng"):
+                raise RuntimeError(
+                    "MeloTTS needs the NLTK resource "
+                    "'averaged_perceptron_tagger_eng' and it could not be "
+                    "downloaded. Install it with `python -m nltk.downloader "
+                    "averaged_perceptron_tagger_eng`."
+                )
+            self._synthesize(text, file_name)
 
-            nltk.download("averaged_perceptron_tagger_eng")
-            return self.generate_audio(text, file_name_no_ext)
+        return file_name
+
+    def _synthesize(self, text, file_name):
+        # Default accent
+        self.model.tts_to_file(text, self.speaker_id, file_name, speed=self.speed)

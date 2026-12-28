@@ -1,7 +1,9 @@
-import json
 import httpx
 from loguru import logger
-from .translate_interface import TranslateInterface
+
+from .translate_interface import TranslateInterface, TranslationError
+
+REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 class DeepLXTranslate(TranslateInterface):
@@ -11,18 +13,30 @@ class DeepLXTranslate(TranslateInterface):
     def __init__(self, api_endpoint: str, target_lang: str):
         self.api_endpoint = api_endpoint
         self.target_lang = target_lang
+        self._client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
 
     # translate v2 endpoint from DeepLX
     def translate(self, text: str) -> str:
-        try:
-            data = {"text": [text], "target_lang": self.target_lang}
-            post_data = json.dumps(data)
-            req = httpx.post(url=self.api_endpoint, data=post_data).text
-            res = json.loads(req)["translations"]
-            res = " ".join([d["text"] for d in res])
-        except Exception as e:
-            logger.critical(f"Error translating text '{text}'. Error message: {e}")
-            logger.critical(f"Response: {req}")
-            raise e
+        """Translate text through a DeepLX server.
 
-        return res
+        Args:
+            text: Text to translate.
+
+        Returns:
+            The translated text.
+
+        Raises:
+            TranslationError: If the server cannot be reached or returns an
+                unusable response.
+        """
+        try:
+            response = self._client.post(
+                self.api_endpoint,
+                json={"text": [text], "target_lang": self.target_lang},
+            )
+            response.raise_for_status()
+            translations = response.json()["translations"]
+            return " ".join(item["text"] for item in translations)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.error(f"DeepLX translation failed: {type(exc).__name__}: {exc}")
+            raise TranslationError(f"DeepLX translation failed: {exc}") from exc

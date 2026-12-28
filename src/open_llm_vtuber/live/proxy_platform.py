@@ -10,11 +10,33 @@ from loguru import logger
 
 from .live_interface import LivePlatformInterface
 
+DEFAULT_PROXY_URL = "ws://localhost:12393/proxy-ws"
+RECONNECT_INITIAL_DELAY = 1.0
+RECONNECT_MAX_DELAY = 30.0
+
+
+def build_proxy_url(host: str, port: int) -> str:
+    """Return the proxy WebSocket URL of a locally running server.
+
+    Args:
+        host: The address the server listens on.
+        port: The server port.
+
+    Returns:
+        A URL a client on the same machine can connect to.
+    """
+    # A wildcard bind address is not a connectable destination.
+    if host in ("", "0.0.0.0", "::"):
+        host = "localhost"
+    elif ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"ws://{host}:{port}/proxy-ws"
+
 
 class ProxyLivePlatform(LivePlatformInterface):
     """Base implementation for platforms forwarding chat through the local proxy."""
 
-    def __init__(self, proxy_url: str = "ws://localhost:12393/proxy-ws") -> None:
+    def __init__(self, proxy_url: str = DEFAULT_PROXY_URL) -> None:
         """Initialize proxy connection state.
 
         Args:
@@ -58,8 +80,13 @@ class ProxyLivePlatform(LivePlatformInterface):
         target_url = proxy_url or self._proxy_url
         try:
             self._websocket = await self._ensure_session().ws_connect(
-                target_url, heartbeat=20, timeout=10
+                target_url,
+                heartbeat=20,
+                timeout=aiohttp.ClientWSTimeout(ws_close=10),
+                # Replies carry base64 audio well beyond the 4 MiB default.
+                max_msg_size=0,
             )
+            self._proxy_url = target_url
             self._connected = True
             logger.info(f"Connected to proxy at {target_url}")
             return True
@@ -116,14 +143,28 @@ class ProxyLivePlatform(LivePlatformInterface):
         self._message_handlers.append(handler)
 
     async def start_receiving(self) -> None:
-        """Receive proxy responses until the connection closes."""
-        if not self.is_connected or self._websocket is None:
+        """Receive proxy responses, reconnecting while the bridge is running.
+
+        Returns when the connection closes and the bridge is not running.
+        """
+        if not self.is_connected:
             logger.error("Cannot receive proxy messages: not connected")
             return
+        while True:
+            await self._receive_until_closed()
+            if not self._running or not await self._reconnect():
+                return
+
+    async def _receive_until_closed(self) -> None:
+        """Dispatch proxy messages until the current connection ends."""
         try:
             async for frame in self._websocket:
                 if frame.type == aiohttp.WSMsgType.TEXT:
-                    data = json.loads(frame.data)
+                    try:
+                        data = json.loads(frame.data)
+                    except ValueError as exc:
+                        logger.warning(f"Ignoring malformed proxy message: {exc}")
+                        continue
                     await self.handle_incoming_messages(data)
                 elif frame.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                     break
@@ -133,6 +174,25 @@ class ProxyLivePlatform(LivePlatformInterface):
             logger.error(f"Error receiving proxy messages: {exc}")
         finally:
             self._connected = False
+
+    async def _reconnect(self) -> bool:
+        """Reconnect with exponential backoff until stopped.
+
+        Returns:
+            True once reconnected, False when the bridge was stopped.
+        """
+        if self._websocket is not None and not self._websocket.closed:
+            await self._websocket.close()
+        delay = RECONNECT_INITIAL_DELAY
+        while self._running:
+            logger.warning(f"Proxy connection lost; reconnecting in {delay:g}s")
+            await asyncio.sleep(delay)
+            if self._running and await self.connect():
+                if self._running:
+                    return True
+                await self.disconnect()  # stopped while connecting
+            delay = min(delay * 2, RECONNECT_MAX_DELAY)
+        return False
 
     async def handle_incoming_messages(self, message: dict[str, Any]) -> None:
         """Dispatch a proxy response to registered handlers.

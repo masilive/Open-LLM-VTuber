@@ -1,6 +1,10 @@
 """Efficient chunked audio accumulation for realtime microphone input."""
 
 import numpy as np
+from loguru import logger
+
+# Five minutes of 16 kHz audio; far longer than one microphone turn.
+DEFAULT_MAX_SAMPLES = 16000 * 60 * 5
 
 
 class AudioBuffer:
@@ -11,10 +15,17 @@ class AudioBuffer:
     rather than the quadratic cost of repeated ``numpy.append`` calls.
     """
 
-    def __init__(self) -> None:
-        """Initialize an empty audio buffer."""
+    def __init__(self, max_samples: int = DEFAULT_MAX_SAMPLES) -> None:
+        """Initialize an empty audio buffer.
+
+        Args:
+            max_samples: Most samples held at once. Audio beyond this is
+                dropped so a stuck microphone cannot exhaust memory.
+        """
         self._chunks: list[np.ndarray] = []
         self._length = 0
+        self._max_samples = max_samples
+        self._overflowed = False
 
     def append_float32(self, samples) -> None:
         """Append mono float32 audio samples.
@@ -23,6 +34,15 @@ class AudioBuffer:
             samples: One-dimensional array-like audio samples.
         """
         array = np.array(samples, dtype=np.float32, copy=True).reshape(-1)
+        space = self._max_samples - self._length
+        if array.size > space:
+            if not self._overflowed:
+                self._overflowed = True
+                logger.warning(
+                    f"Audio buffer is full ({self._max_samples} samples); "
+                    "dropping further audio until it is consumed."
+                )
+            array = array[:space].copy()
         if array.size == 0:
             return
         self._chunks.append(array)
@@ -62,6 +82,7 @@ class AudioBuffer:
         """Discard all buffered audio."""
         self._chunks.clear()
         self._length = 0
+        self._overflowed = False
 
     def __len__(self) -> int:
         """Return the number of buffered samples.

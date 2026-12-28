@@ -10,6 +10,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, project_root)
 
 from src.open_llm_vtuber.config_manager.utils import read_yaml, validate_config
+from src.open_llm_vtuber.live.proxy_platform import build_proxy_url
 from src.open_llm_vtuber.live.kick_live import KickLivePlatform
 
 
@@ -35,6 +36,11 @@ async def main() -> None:
             "KICK_CLIENT_SECRET or configure them"
         )
         return
+    system_config = config.system_config
+    if not system_config.enable_proxy:
+        logger.warning(
+            "system_config.enable_proxy is false: the server has no /proxy-ws"
+        )
     platform = KickLivePlatform(
         channel_slugs=kick_config.channel_slugs,
         client_id=client_id,
@@ -44,6 +50,7 @@ async def main() -> None:
         webhook_path=kick_config.webhook_path,
         include_author=kick_config.include_author,
         verify_signatures=kick_config.verify_signatures,
+        proxy_url=build_proxy_url(system_config.host, system_config.port),
     )
     await platform.run()
 

@@ -1,12 +1,11 @@
-import io
 import os
 import re
 import torch
 import numpy as np
-import soundfile as sf
 from funasr import AutoModel
 from .asr_interface import ASRInterface
 from typing import Optional
+from loguru import logger
 
 # Try to import modelscope for local cache detection
 try:
@@ -14,7 +13,7 @@ try:
 
     MODEL_SCOPE_DOWNLOAD_AVAILABLE = True
 except ImportError:
-    print("Warning: Unable to import modelscope.hub.snapshot_download.")
+    logger.warning("Unable to import modelscope.hub.snapshot_download.")
     MODEL_SCOPE_DOWNLOAD_AVAILABLE = False
 
 # Model alias to actual ModelScope ID mapping table
@@ -96,7 +95,7 @@ class VoiceRecognition(ASRInterface):
                 # Not found in local cache, use original ID
                 pass
             except Exception as e:
-                print(f"Error occurred while checking '{resolved_id}': {e}")
+                logger.warning(f"Error occurred while checking '{resolved_id}': {e}")
 
         return final_input_for_automodel
 
@@ -110,6 +109,8 @@ class VoiceRecognition(ASRInterface):
             language=self.language,
         )
 
+        if not res:
+            return ""
         full_text = res[0]["text"]
 
         # SenseVoiceSmall may spits out some tags
@@ -122,10 +123,3 @@ class VoiceRecognition(ASRInterface):
         full_text = re.sub(r"< \|.*?\| >", "", full_text)
 
         return full_text.strip()
-
-    def _numpy_to_wav_in_memory(self, numpy_array: np.ndarray, sample_rate):
-        memory_file = io.BytesIO()
-        sf.write(memory_file, numpy_array, sample_rate, format="WAV")
-        memory_file.seek(0)
-
-        return memory_file

@@ -1,24 +1,30 @@
 import os
-from typing import Callable
-import numpy as np
-from loguru import logger
-import azure.cognitiveservices.speech as speechsdk
-from .asr_interface import ASRInterface
-import soundfile as sf
+import threading
 import uuid
-import asyncio
+from typing import Callable
+
+import azure.cognitiveservices.speech as speechsdk
+import numpy as np
+import soundfile as sf
+from loguru import logger
+
+from .asr_interface import ASRInterface
 
 CACHE_DIR = "cache"
+# Time allowed on top of the audio duration for Azure to finish recognizing.
+RECOGNITION_GRACE_SECONDS = 30
 
 
 class VoiceRecognition(ASRInterface):
     def __init__(
         self,
-        subscription_key=os.getenv("AZURE_API_Key"),
-        region=os.getenv("AZURE_REGION"),
-        languages=["en-US", "zh-CN"],
+        subscription_key: str | None = None,
+        region: str | None = None,
+        languages: list[str] | None = None,
         callback: Callable = logger.info,
     ):
+        subscription_key = subscription_key or os.getenv("AZURE_API_Key")
+        region = region or os.getenv("AZURE_REGION")
         if not subscription_key or not region:
             raise ValueError(
                 "Azure Speech Services requires both subscription_key and region. "
@@ -37,83 +43,35 @@ class VoiceRecognition(ASRInterface):
             # Set the languages for auto detection
             self.speech_config.set_property(
                 speechsdk.PropertyId.SpeechServiceConnection_AutoDetectSourceLanguages,
-                ",".join(languages),
+                ",".join(languages or ["en-US", "zh-CN"]),
             )
         except Exception as e:
             logger.error(f"Failed to initialize Azure Speech Config: {e}")
             raise
 
-    def _create_speech_recognizer(self, uses_default_microphone: bool = True):
-        """
-        Create a speech recognizer instance with the specified configuration.
+    def transcribe_np(self, audio: np.ndarray) -> str:
+        """Transcribe audio with Azure Speech Services.
+
+        This blocks on the network; async callers use ``async_transcribe_np``,
+        which runs it in a worker thread.
 
         Args:
-            uses_default_microphone (bool): Whether to use default microphone
+            audio: Mono float audio sampled at 16 kHz.
 
         Returns:
-            SpeechRecognizer: Configured speech recognizer instance
-        """
-        try:
-            audio_config = speechsdk.AudioConfig(
-                use_default_microphone=uses_default_microphone
-            )
-            return speechsdk.SpeechRecognizer(
-                speech_config=self.speech_config, audio_config=audio_config
-            )
-        except Exception as e:
-            logger.warning(f"Failed to create speech recognizer: {e}")
-            raise
-
-    async def async_transcribe_np(self, audio: np.ndarray) -> str:
-        """
-        Asynchronously transcribe audio data using Azure Speech Services with auto language detection.
-
-        Args:
-            audio (np.ndarray): Audio data as numpy array
-
-        Returns:
-            str: Transcribed text
+            The recognized text, or an empty string when there is no speech.
 
         Raises:
-            Exception: If transcription fails
+            RuntimeError: If Azure reports an error or does not finish in time.
         """
+        if len(audio) == 0:
+            return ""
         temp_file = os.path.join(CACHE_DIR, f"{uuid.uuid4()}.wav")
 
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
-            sf.write(temp_file, audio, 16000, "PCM_16")
-
-            audio_config = speechsdk.AudioConfig(filename=temp_file)
-            speech_recognizer = speechsdk.SpeechRecognizer(
-                speech_config=self.speech_config, audio_config=audio_config
-            )
-
-            # Perform recognition
-            result = speech_recognizer.recognize_once()
-
-            if result.reason == speechsdk.ResultReason.RecognizedSpeech:
-                # Get detected language
-                detected_language = result.properties.get(
-                    speechsdk.PropertyId.SpeechServiceConnection_AutoDetectSourceLanguageResult
-                )
-                logger.debug(f"Detected language: {detected_language}")
-                return result.text
-            elif result.reason == speechsdk.ResultReason.NoMatch:
-                logger.warning(
-                    f"No speech could be recognized: {result.no_match_details}"
-                )
-                return ""
-            elif result.reason == speechsdk.ResultReason.Canceled:
-                cancellation_details = result.cancellation_details
-                logger.error(
-                    f"Speech Recognition canceled: {cancellation_details.reason}"
-                )
-                if cancellation_details.reason == speechsdk.CancellationReason.Error:
-                    logger.error(f"Error details: {cancellation_details.error_details}")
-                raise Exception(
-                    f"Speech Recognition failed: {cancellation_details.reason}"
-                )
-
+            sf.write(temp_file, audio, self.SAMPLE_RATE, "PCM_16")
+            return self._recognize_file(temp_file, len(audio) / self.SAMPLE_RATE)
         except Exception as e:
             logger.error(f"Transcription failed: {e}")
             raise
@@ -121,35 +79,49 @@ class VoiceRecognition(ASRInterface):
             try:
                 if os.path.exists(temp_file):
                     os.remove(temp_file)
-            except Exception as e:
+            except OSError as e:
                 logger.debug(f"Failed to remove temporary file {temp_file}: {e}")
 
-    def transcribe_np(self, audio: np.ndarray) -> str:
-        """
-        Synchronously transcribe audio data using Azure Speech Services.
+    def _recognize_file(self, path: str, duration_seconds: float) -> str:
+        """Recognize every utterance in a WAV file, not just the first one."""
+        recognizer = speechsdk.SpeechRecognizer(
+            speech_config=self.speech_config,
+            audio_config=speechsdk.AudioConfig(filename=path),
+        )
+        finished = threading.Event()
+        texts: list[str] = []
+        errors: list[str] = []
 
-        Args:
-            audio (np.ndarray): Audio data as numpy array
+        def on_recognized(event) -> None:
+            result = event.result
+            if result.reason != speechsdk.ResultReason.RecognizedSpeech:
+                logger.debug(f"No speech recognized: {result.reason}")
+                return
+            language = result.properties.get(
+                speechsdk.PropertyId.SpeechServiceConnection_AutoDetectSourceLanguageResult
+            )
+            logger.debug(f"Detected language: {language}")
+            if result.text:
+                texts.append(result.text)
 
-        Returns:
-            str: Transcribed text
+        def on_canceled(event) -> None:
+            details = event.cancellation_details
+            if details.reason == speechsdk.CancellationReason.Error:
+                errors.append(f"{details.reason}: {details.error_details}")
+            finished.set()
 
-        Raises:
-            Exception: If transcription fails
-        """
+        recognizer.recognized.connect(on_recognized)
+        recognizer.canceled.connect(on_canceled)
+        recognizer.session_stopped.connect(lambda event: finished.set())
+
+        recognizer.start_continuous_recognition()
         try:
-            try:
-                loop = asyncio.get_event_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
+            completed = finished.wait(duration_seconds + RECOGNITION_GRACE_SECONDS)
+        finally:
+            recognizer.stop_continuous_recognition()
 
-            # Run async method synchronously
-            return loop.run_until_complete(self.async_transcribe_np(audio))
-        except Exception as e:
-            logger.error(f"Transcription failed: {e}")
-            raise
-
-
-if __name__ == "__main__":
-    service = VoiceRecognition()
+        if errors:
+            raise RuntimeError(f"Speech Recognition failed: {errors[0]}")
+        if not completed:
+            raise RuntimeError("Speech Recognition timed out")
+        return " ".join(texts)

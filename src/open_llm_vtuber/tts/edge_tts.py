@@ -21,8 +21,7 @@ class TTSEngine(TTSInterface):
         self.file_extension = "mp3"
         self.new_audio_dir = "cache"
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
     def generate_audio(self, text, file_name_no_ext=None):
         """
@@ -45,6 +44,7 @@ class TTSEngine(TTSInterface):
         except Exception as e:
             logger.critical(f"\nError: edge-tts unable to generate audio: {e}")
             logger.critical("It's possible that edge-tts is blocked in your region.")
+            self.discard_partial_file(file_name)
             return None
 
         return file_name

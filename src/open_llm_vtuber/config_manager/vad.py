@@ -1,5 +1,5 @@
 # config_manager/vad.py
-from pydantic import ValidationInfo, Field, model_validator
+from pydantic import Field, model_validator
 from typing import Literal, Optional, Dict, ClassVar
 from .i18n import I18nMixin, Description
 
@@ -39,7 +39,7 @@ class SileroVADConfig(I18nMixin):
 
 
 class VADConfig(I18nMixin):
-    """Configuration for Automatic Speech Recognition."""
+    """Configuration for Voice Activity Detection."""
 
     vad_model: Optional[Literal["silero_vad"]] = Field(None, alias="vad_model")
     silero_vad: Optional[SileroVADConfig] = Field(None, alias="silero_vad")
@@ -54,11 +54,11 @@ class VADConfig(I18nMixin):
     }
 
     @model_validator(mode="after")
-    def check_asr_config(cls, values: "VADConfig", info: ValidationInfo):
-        vad_model = values.silero_vad
-
-        # Only validate the selected ASR model
-        if vad_model == "silero_vad" and values.silero_vad is not None:
-            values.silero_vad.model_validate(values.silero_vad.model_dump())
-
-        return values
+    def check_selected_engine(self) -> "VADConfig":
+        """Require the settings section of the selected engine."""
+        if self.vad_model is not None and getattr(self, self.vad_model) is None:
+            raise ValueError(
+                f"vad_config.vad_model is '{self.vad_model}' but the "
+                f"'{self.vad_model}' section is missing"
+            )
+        return self

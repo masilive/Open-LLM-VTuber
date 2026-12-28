@@ -1,5 +1,5 @@
 # src/open_llm_vtuber/tts/elevenlabs_tts.py
-import os
+import wave
 from pathlib import Path
 
 from loguru import logger
@@ -47,11 +47,15 @@ class TTSEngine(TTSInterface):
         self.style = style
         self.use_speaker_boost = use_speaker_boost
 
+        # Raw PCM has no header; remember its rate so it can be wrapped as WAV.
+        self.pcm_sample_rate: int | None = None
+
         # Determine file extension from output format
         if "mp3" in output_format:
             self.file_extension = "mp3"
-        elif "pcm" in output_format:
+        elif output_format.startswith("pcm_"):
             self.file_extension = "wav"
+            self.pcm_sample_rate = int(output_format.split("_")[1])
         else:
             logger.warning(
                 f"Unknown output format '{output_format}', defaulting to mp3 extension."
@@ -64,12 +68,9 @@ class TTSEngine(TTSInterface):
             logger.info("ElevenLabs TTS Engine initialized successfully")
         except Exception as e:
             logger.critical(f"Failed to initialize ElevenLabs client: {e}")
-            self.client = None
-            raise e
+            raise
 
-    def generate_audio(
-        self, text: str, file_name_no_ext: str | None = None
-    ) -> str | None:
+    def generate_audio(self, text: str, file_name_no_ext: str | None = None) -> str:
         """
         Generate speech audio file using ElevenLabs TTS.
 
@@ -78,11 +79,11 @@ class TTSEngine(TTSInterface):
             file_name_no_ext (str, optional): Name of the file without extension. Defaults to a generated name.
 
         Returns:
-            str: The path to the generated audio file, or None if generation failed.
+            str: The path to the generated audio file.
+
+        Raises:
+            Exception: Whatever the ElevenLabs client raises when synthesis fails.
         """
-        if not self.client:
-            logger.error("ElevenLabs client not initialized. Cannot generate audio.")
-            return None
 
         # Use the configured file extension
         file_name = self.generate_cache_file_name(file_name_no_ext, self.file_extension)
@@ -108,9 +109,7 @@ class TTSEngine(TTSInterface):
             )
 
             # Write the audio data to file
-            with open(speech_file_path, "wb") as f:
-                for chunk in audio:
-                    f.write(chunk)
+            self._write_audio(speech_file_path, audio)
 
             logger.info(
                 f"Successfully generated audio file via ElevenLabs: {speech_file_path}"
@@ -118,29 +117,22 @@ class TTSEngine(TTSInterface):
 
         except Exception as e:
             logger.critical(f"Error: ElevenLabs TTS unable to generate audio: {e}")
-            # Clean up potentially incomplete file
-            if speech_file_path.exists():
-                try:
-                    os.remove(speech_file_path)
-                except OSError as rm_err:
-                    logger.error(
-                        f"Could not remove incomplete file {speech_file_path}: {rm_err}"
-                    )
-            raise e
+            self.discard_partial_file(file_name)
+            raise
 
         return str(speech_file_path)
 
+    def _write_audio(self, path: Path, chunks) -> None:
+        """Write streamed audio, adding a WAV header around raw PCM output."""
+        if self.pcm_sample_rate is None:
+            with open(path, "wb") as f:
+                for chunk in chunks:
+                    f.write(chunk)
+            return
 
-# Example usage (optional, for testing)
-# if __name__ == '__main__':
-#     tts_engine = TTSEngine(
-#         api_key="your_api_key",
-#         voice_id="JBFqnCBsd6RMkjVDRZzb",
-#         model_id="eleven_multilingual_v2"
-#     )
-#     test_text = "Hello world! This is a test using ElevenLabs."
-#     audio_path = tts_engine.generate_audio(test_text, "elevenlabs_test")
-#     if audio_path:
-#         print(f"Generated audio saved to: {audio_path}")
-#     else:
-#         print("Failed to generate audio.")
+        with wave.open(str(path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(self.pcm_sample_rate)
+            for chunk in chunks:
+                wav_file.writeframes(chunk)

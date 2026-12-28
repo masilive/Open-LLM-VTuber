@@ -1,5 +1,5 @@
 # config_manager/character.py
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from typing import Dict, ClassVar
 from .i18n import I18nMixin, Description
 from .asr import ASRConfig
@@ -16,7 +16,9 @@ class CharacterConfig(I18nMixin):
     conf_name: str = Field(..., alias="conf_name")
     conf_uid: str = Field(..., alias="conf_uid")
     live2d_model_name: str = Field(..., alias="live2d_model_name")
-    character_name: str = Field(default="", alias="character_name")
+    character_name: str = Field(
+        default="", alias="character_name", validate_default=True
+    )
     human_name: str = Field(default="Human", alias="human_name")
     avatar: str = Field(default="", alias="avatar")
     persona_prompt: str = Field(..., alias="persona_prompt")
@@ -78,7 +80,6 @@ class CharacterConfig(I18nMixin):
         return v
 
     @field_validator("character_name")
-    def set_default_character_name(cls, v, values):
-        if not v and "conf_name" in values:
-            return values["conf_name"]
-        return v
+    def set_default_character_name(cls, v: str, info: ValidationInfo) -> str:
+        """Name the character after its configuration when no name is given."""
+        return v or info.data.get("conf_name", v)

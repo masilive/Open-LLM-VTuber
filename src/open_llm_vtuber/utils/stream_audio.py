@@ -17,13 +17,14 @@ def _get_volume_by_chunks(audio: AudioSegment, chunk_length_ms: int) -> list:
         chunk_length_ms (int): The length of each audio chunk in milliseconds.
 
     Returns:
-        list: Normalized volumes for each chunk.
+        list: Normalized volumes for each chunk; all zero for silent audio and
+            empty for empty audio.
     """
     chunks = make_chunks(audio, chunk_length_ms)
     volumes = [chunk.rms for chunk in chunks]
-    max_volume = max(volumes)
+    max_volume = max(volumes, default=0)
     if max_volume == 0:
-        raise ValueError("Audio is empty or all zero.")
+        return [0.0] * len(volumes)
     return [volume / max_volume for volume in volumes]
 
 
@@ -68,7 +69,7 @@ def prepare_audio_payload(
     except Exception as e:
         raise ValueError(
             f"Error loading or converting generated audio file to wav file '{audio_path}': {e}"
-        )
+        ) from e
     audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
     volumes = _get_volume_by_chunks(audio, chunk_length_ms)
 

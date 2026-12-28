@@ -58,6 +58,15 @@ class TTSInterface(metaclass=abc.ABCMeta):
         except Exception as e:
             logger.error(f"Failed to remove file {filepath}: {e}")
 
+    def discard_partial_file(self, filepath: str) -> None:
+        """Delete whatever a failed synthesis left behind.
+
+        Args:
+            filepath: Output path of the failed synthesis; it may not exist.
+        """
+        if os.path.exists(filepath):
+            self.remove_file(filepath, verbose=False)
+
     def generate_cache_file_name(self, file_name_no_ext=None, file_extension="wav"):
         """
         Generate a cross-platform cache file name.
@@ -71,8 +80,7 @@ class TTSInterface(metaclass=abc.ABCMeta):
         str: the path to the generated cache file
         """
         cache_dir = "cache"
-        if not os.path.exists(cache_dir):
-            os.makedirs(cache_dir)
+        os.makedirs(cache_dir, exist_ok=True)
 
         if file_name_no_ext is None:
             file_name_no_ext = "temp"

@@ -37,6 +37,7 @@ from .tts import (
     GPTSoVITSConfig,
     FishAPITTSConfig,
     SherpaOnnxTTSConfig,
+    Pyttsx3TTSConfig,
 )
 from .vad import (
     VADConfig,
@@ -107,6 +108,7 @@ __all__ = [
     "GPTSoVITSConfig",
     "FishAPITTSConfig",
     "SherpaOnnxTTSConfig",
+    "Pyttsx3TTSConfig",
     # VAD related classes
     "VADConfig",
     "SileroVADConfig",

@@ -49,8 +49,7 @@ class TTSEngine(TTSInterface):
         self.new_audio_dir = "cache"
         self.temp_audio_file = "temp_openai"  # Use a different temp name
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
         try:
             # Initialize OpenAI client
@@ -105,27 +104,7 @@ class TTSEngine(TTSInterface):
 
         except Exception as e:
             logger.critical(f"Error: OpenAI TTS unable to generate audio: {e}")
-            # Clean up potentially incomplete file
-            if speech_file_path.exists():
-                try:
-                    os.remove(speech_file_path)
-                except OSError as rm_err:
-                    logger.error(
-                        f"Could not remove incomplete file {speech_file_path}: {rm_err}"
-                    )
+            self.discard_partial_file(file_name)
             return None
 
         return str(speech_file_path)
-
-
-# Example usage (optional, for testing with the compatible endpoint)
-# if __name__ == '__main__':
-#     # Configure TTSEngine to use the specific model and voice from the example
-#     # The base_url and api_key will use the defaults set in __init__
-#     tts_engine = TTSEngine(model="kokoro", voice="af_sky+af_bella")
-#     test_text = "Hello world! This is a test using the compatible endpoint."
-#     audio_path = tts_engine.generate_audio(test_text, "compatible_endpoint_test")
-#     if audio_path:
-#         print(f"Generated audio saved to: {audio_path}")
-#     else:
-#         print("Failed to generate audio.")
