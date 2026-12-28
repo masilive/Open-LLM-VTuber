@@ -54,6 +54,9 @@ class FakeAgent:
         """Initialize the fake agent."""
         self.sentences = sentences
 
+    def observe_user_message(self, text):
+        """Accept the human's words."""
+
     def chat(self, batch_input):
         """Return an async stream of sentence outputs."""
 

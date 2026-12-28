@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from src.open_llm_vtuber import service_context as module
+from src.open_llm_vtuber.config_manager.agent import MCPToolPolicy
 from src.open_llm_vtuber.service_context import ServiceContext, deep_merge
 from tests.support.harness import FakeAgent, FakeASR, FakeTTS, build_config
 
@@ -59,8 +60,9 @@ class Adapter:
     def __init__(self, server_registery=None) -> None:
         self.requested = []
 
-    async def get_tool_bundle(self, servers):
+    async def get_tool_bundle(self, servers, policy=None):
         self.requested.append(servers)
+        self.policy = policy
         if Adapter.error:
             raise Adapter.error
         return Adapter.bundle
@@ -559,3 +561,15 @@ async def test_a_shared_agent_is_not_closed_by_the_session(engines) -> None:
     await session.close()
 
     assert shared.closed == 0
+
+
+async def test_tool_policy_reaches_discovery_and_execution(engines):
+    config = _with_tools(_config())
+    settings = config.character_config.agent_config.agent_settings.basic_memory_agent
+    settings.mcp_tool_policy = MCPToolPolicy(default="deny")
+    context = ServiceContext()
+
+    await context.load_from_config(config)
+
+    assert context.tool_adapter.policy.default == "deny"
+    assert context.tool_executor._policy.default == "deny"

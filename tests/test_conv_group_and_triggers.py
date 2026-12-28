@@ -34,6 +34,7 @@ class Agent:
         self.name = name
         self.turns = list(turns)
         self.inputs = []
+        self.heard = []
         self.interrupts = []
         self.group = None
         self.last_response_failed = False
@@ -42,6 +43,10 @@ class Agent:
     def start_group_conversation(self, human_name, ai_participants):
         """Record the participants."""
         self.group = ai_participants
+
+    def observe_user_message(self, text):
+        """Record what the human said."""
+        self.heard.append(text)
 
     def handle_interrupt(self, heard_response):
         """Record an interrupt."""
@@ -645,3 +650,39 @@ async def test_group_interrupt_of_a_dissolved_group(server, room):
     assert task.cancelled()
     assert server.tasks == {}
     assert room.agent("a").interrupts == []
+
+
+@pytest.mark.parametrize(
+    "metadata, heard", [(None, ["yes"]), ({"proactive_speak": True}, [])]
+)
+async def test_group_approvals_come_only_from_the_sender(room, metadata, heard):
+    await run_group(room, 2, user_input="yes", metadata=metadata)
+
+    first, *others = [room.contexts[uid].agent_engine for uid in UIDS]
+    assert first.heard == heard
+    assert all(agent.heard == [] for agent in others)
+
+
+async def test_group_approval_request_goes_only_to_the_owner(room):
+    context = room.contexts["a"]
+    status = {
+        "type": "tool_call_status",
+        "status": "error",
+        "approval_request": "weather {}",
+    }
+    context.agent_engine.turns = [[status]]
+    tts_manager = group.TTSTaskManager()
+
+    await group.process_member_response(
+        context,
+        None,
+        room.connections["a"].send_text,
+        tts_manager,
+        room.broadcast,
+        UIDS,
+    )
+    await tts_manager.wait_for_delivery()
+
+    shown = [m for m in room.inbox["a"] if m["type"] == "audio"]
+    assert "weather {}" in shown[0]["display_text"]["text"]
+    assert all(m["type"] != "audio" for m in room.inbox["b"])

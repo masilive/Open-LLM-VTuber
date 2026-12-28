@@ -3,12 +3,52 @@ This module contains the pydantic model for the configurations of
 different types of agents.
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Dict, ClassVar, Optional, Literal, List
 from .i18n import I18nMixin, Description
 from .stateless_llm import StatelessLLMConfigs
 
 # ======== Configurations for different Agents ========
+
+ToolAction = Literal["allow", "confirm", "deny"]
+
+
+class MCPToolPolicy(I18nMixin, BaseModel):
+    """What the model may do with each MCP tool."""
+
+    # A misspelt "default" or "tools" must not silently allow everything.
+    model_config = ConfigDict(extra="forbid")
+
+    default: ToolAction = Field("allow", alias="default")
+    tools: Dict[str, ToolAction] = Field(default_factory=dict, alias="tools")
+
+    DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
+        "default": Description(
+            en="Action for tools not listed: 'allow', 'confirm' or 'deny'",
+            zh="未列出的工具的处理方式：'allow'、'confirm' 或 'deny'",
+        ),
+        "tools": Description(
+            en="Action for individual tools, by tool name",
+            zh="按工具名称单独设置处理方式",
+        ),
+    }
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def empty_tools(cls, value):
+        """Read a ``tools:`` key with nothing under it as no overrides."""
+        return {} if value is None else value
+
+    def action_for(self, tool_name: str) -> ToolAction:
+        """Return the action configured for a tool.
+
+        Args:
+            tool_name: Name of the tool as the MCP server reports it.
+
+        Returns:
+            ToolAction: The tool's own action, or ``default``.
+        """
+        return self.tools.get(tool_name, self.default)
 
 
 class BasicMemoryAgentConfig(I18nMixin, BaseModel):
@@ -34,6 +74,7 @@ class BasicMemoryAgentConfig(I18nMixin, BaseModel):
     segment_method: Literal["regex", "pysbd"] = Field("pysbd", alias="segment_method")
     use_mcpp: Optional[bool] = Field(False, alias="use_mcpp")
     mcp_enabled_servers: Optional[List[str]] = Field([], alias="mcp_enabled_servers")
+    mcp_tool_policy: Optional[MCPToolPolicy] = Field(None, alias="mcp_tool_policy")
 
     DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
         "llm_provider": Description(
@@ -55,6 +96,10 @@ class BasicMemoryAgentConfig(I18nMixin, BaseModel):
         "mcp_enabled_servers": Description(
             en="List of MCP servers to enable for the agent",
             zh="为智能体启用 MCP 服务器列表",
+        ),
+        "mcp_tool_policy": Description(
+            en="Which MCP tools run, wait for the user's approval or are blocked",
+            zh="哪些 MCP 工具可直接运行、需要用户批准或被禁止",
         ),
     }
 

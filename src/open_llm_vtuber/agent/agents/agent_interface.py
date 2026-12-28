@@ -29,6 +29,17 @@ class AgentInterface(ABC):
         """
         return self
 
+    def observe_user_message(self, text: str) -> None:
+        """
+        Hear what the human said, before the reply to it is generated.
+
+        Only words the human typed or spoke are passed here, never text from
+        other AI characters, so it can be trusted to approve tool calls.
+
+        Args:
+            text: The message as typed or transcribed.
+        """
+
     def bind_tools(self, tool_manager, tool_executor) -> None:
         """Replace the tools of an agent that supports tool calling.
 

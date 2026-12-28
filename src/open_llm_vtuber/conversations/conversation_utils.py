@@ -8,7 +8,7 @@ from loguru import logger
 from ..message_handler import message_handler
 from .types import WebSocketSend, BroadcastContext
 from .tts_manager import TTSTaskManager
-from ..agent.output_types import SentenceOutput, AudioOutput
+from ..agent.output_types import SentenceOutput, AudioOutput, DisplayText
 from ..agent.input_types import BatchInput, TextData, ImageData, TextSource, ImageSource
 from ..asr.asr_interface import ASRInterface
 from ..live2d_model import Live2dModel
@@ -43,6 +43,45 @@ def create_batch_input(
         if images
         else None,
         metadata=metadata,
+    )
+
+
+async def show_approval_request(
+    status: Dict[str, Any],
+    character_config: Any,
+    live2d_model: Live2dModel,
+    tts_engine: TTSInterface,
+    websocket_send: WebSocketSend,
+    tts_manager: TTSTaskManager,
+) -> None:
+    """Write a tool call that awaits approval into the chat, without speaking it.
+
+    The server writes this itself so that the user approves the real call and not
+    the model's description of it.
+
+    Args:
+        status: A tool status update; only one with ``approval_request`` is shown.
+        character_config: Character the message is shown as.
+        live2d_model: Live2D model of the character.
+        tts_engine: Speech engine of the character; nothing is synthesised.
+        websocket_send: Sends to the client that can approve the call.
+        tts_manager: Keeps the message in order with the spoken sentences.
+    """
+    request = status.get("approval_request")
+    if not request:
+        return
+    await tts_manager.speak(
+        tts_text="",
+        display_text=DisplayText(
+            # The frontend joins this to the next sentence, hence the space.
+            text=f'[Approval needed] Reply "yes" to run: {request} ',
+            name=character_config.character_name,
+            avatar=character_config.avatar,
+        ),
+        actions=None,
+        live2d_model=live2d_model,
+        tts_engine=tts_engine,
+        websocket_send=websocket_send,
     )
 
 

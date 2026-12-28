@@ -10,6 +10,7 @@ from ..agent.output_types import AudioOutput, SentenceOutput
 from .conversation_utils import (
     create_batch_input,
     process_agent_output,
+    show_approval_request,
     process_user_input,
     finalize_conversation_turn,
     cleanup_conversation,
@@ -103,6 +104,11 @@ async def process_group_conversation(
             logger.info("Ignoring empty group input")
             await broadcast_chain_end(broadcast_func, members)
             return
+
+        # Only the sender's own character hears it: their reply may approve a
+        # tool call that character is holding, and nobody else's.
+        if not (metadata and metadata.get("proactive_speak")):
+            initiator_context.agent_engine.observe_user_message(input_text)
 
         # Check if we should skip storing this input to history
         skip_history = metadata and metadata.get("skip_history", False)
@@ -445,6 +451,14 @@ async def process_member_response(
                     logger.debug(f"Broadcasting tool status update: {output_item}")
                     output_item["name"] = context.character_config.character_name
                     await broadcast_func(group_members, output_item)
+                    await show_approval_request(
+                        output_item,
+                        context.character_config,
+                        context.live2d_model,
+                        context.tts_engine,
+                        current_ws_send,
+                        tts_manager,
+                    )
                 else:
                     logger.warning(
                         "Cannot broadcast tool status: broadcast_func or group_members missing."
