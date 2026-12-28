@@ -261,9 +261,9 @@ def test_version_and_log_files(entry, project_dir) -> None:
     logger.debug("to file only")
 
     assert entry.get_version() == "9.9.9"
-    assert "to file only" in next((project_dir / "logs").iterdir()).read_text(
-        encoding="utf-8"
-    )
+    # The upgrader writes its own log next to this one, in no fixed order.
+    (debug_log,) = (project_dir / "logs").glob("debug_*.log")
+    assert "to file only" in debug_log.read_text(encoding="utf-8")
 
 
 def test_server_starts_with_the_user_config(entry, served, project_dir) -> None:
