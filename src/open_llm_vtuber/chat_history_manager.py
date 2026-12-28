@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import threading
 import uuid
 from datetime import datetime
 from typing import Literal, List, TypedDict, Optional
@@ -16,19 +17,26 @@ class HistoryMessage(TypedDict):
     avatar: Optional[str]
 
 
+# History is read in worker threads and written on the event loop. The lock also
+# keeps Windows from refusing to replace a file that is open for reading.
+_history_lock = threading.RLock()
+# Summaries of already parsed files, valid while size and mtime are unchanged.
+_summary_cache: dict[str, tuple[tuple[int, int], Optional[dict]]] = {}
+# Path separators, drive or stream markers, wildcards and control characters.
+_UNSAFE_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+
+
 def _is_safe_filename(filename: str) -> bool:
     """Validate filename for safety and allowed characters"""
-    if not filename or len(filename) > 255:
+    if not filename or len(filename) > 255 or filename in (".", ".."):
         return False
-
-    # Allow alphanumeric, hyphen, underscore, and common unicode characters
-    # Block any filesystem special characters, control characters, and path separators
-    pattern = re.compile(r"^[\w\-_\u0020-\u007E\u00A0-\uFFFF]+$")
-    return bool(pattern.match(filename))
+    return not _UNSAFE_NAME.search(filename)
 
 
 def _sanitize_path_component(component: str) -> str:
     """Sanitize and validate a path component"""
+    if not isinstance(component, str):
+        raise ValueError(f"Invalid path component: {component!r}")
     # Remove any path components, get just the basename
     sanitized = os.path.basename(component.strip())
 
@@ -36,6 +44,38 @@ def _sanitize_path_component(component: str) -> str:
         raise ValueError(f"Invalid characters in path component: {component}")
 
     return sanitized
+
+
+def _read_history_file(filepath: str) -> list:
+    with _history_lock:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError("History file does not contain a list")
+    return data
+
+
+def _write_history_file(filepath: str, history_data: list) -> None:
+    """Replace a history file atomically, keeping one message per line."""
+    lines = ",\n".join(json.dumps(item, ensure_ascii=False) for item in history_data)
+    temporary = f"{filepath}.{uuid.uuid4().hex}.tmp"
+    with _history_lock:
+        try:
+            with open(temporary, "w", encoding="utf-8") as f:
+                f.write(f"[\n{lines}\n]\n" if lines else "[]\n")
+            os.replace(temporary, filepath)
+            _summary_cache.pop(filepath, None)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+
+
+def history_exists(conf_uid: str, history_uid: str) -> bool:
+    """Return whether a history file exists for a client-supplied identifier."""
+    try:
+        return os.path.isfile(_get_safe_history_path(conf_uid, history_uid))
+    except ValueError:
+        return False
 
 
 def _ensure_conf_dir(conf_uid: str) -> str:
@@ -80,8 +120,7 @@ def create_new_history(conf_uid: str) -> str:
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
             }
         ]
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(initial_data, f, ensure_ascii=False, indent=2)
+        _write_history_file(filepath, initial_data)
     except Exception as e:
         logger.error(f"Failed to create new history file: {e}")
         return ""
@@ -121,11 +160,12 @@ def store_message(
     history_data = []
     if os.path.exists(filepath):
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                history_data = json.load(f)
-        except Exception:
-            logger.error(f"Failed to load history file: {filepath}")
-            pass
+            history_data = _read_history_file(filepath)
+        except Exception as e:
+            # Keep the damaged conversation instead of overwriting it.
+            backup = f"{filepath}.{datetime.now():%Y%m%d%H%M%S}.corrupt"
+            os.replace(filepath, backup)
+            logger.error(f"Unreadable history file moved to {backup}: {e}")
 
     now_str = datetime.now().isoformat(timespec="seconds")
     new_item = {
@@ -141,9 +181,7 @@ def store_message(
         new_item["avatar"] = avatar
 
     history_data.append(new_item)
-
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(history_data, f, ensure_ascii=False, indent=2)
+    _write_history_file(filepath, history_data)
     logger.debug(f"Successfully stored {role} message")
 
 
@@ -157,8 +195,7 @@ def get_metadata(conf_uid: str, history_uid: str) -> dict:
         return {}
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            history_data = json.load(f)
+        history_data = _read_history_file(filepath)
 
         if history_data and history_data[0]["role"] == "metadata":
             return history_data[0]
@@ -181,8 +218,7 @@ def update_metadate(conf_uid: str, history_uid: str, metadata: dict) -> bool:
         return False
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            history_data = json.load(f)
+        history_data = _read_history_file(filepath)
 
         if history_data and history_data[0]["role"] == "metadata":
             # Update existing metadata while preserving other fields
@@ -196,8 +232,7 @@ def update_metadate(conf_uid: str, history_uid: str, metadata: dict) -> bool:
             new_metadata.update(metadata)  # Add new fields
             history_data.insert(0, new_metadata)
 
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(history_data, f, ensure_ascii=False, indent=2)
+        _write_history_file(filepath, history_data)
 
         logger.debug(f"Updated metadata for history {history_uid}")
         return True
@@ -222,11 +257,11 @@ def get_history(conf_uid: str, history_uid: str) -> List[HistoryMessage]:
         return []
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            history_data = json.load(f)
-            # Filter out metadata
-            return [msg for msg in history_data if msg["role"] != "metadata"]
-    except Exception:
+        history_data = _read_history_file(filepath)
+        # Filter out metadata
+        return [msg for msg in history_data if msg["role"] != "metadata"]
+    except Exception as e:
+        logger.error(f"Failed to read history file {filepath}: {e}")
         return []
 
 
@@ -240,11 +275,26 @@ def delete_history(conf_uid: str, history_uid: str) -> bool:
     try:
         if os.path.exists(filepath):
             os.remove(filepath)
+            _summary_cache.pop(filepath, None)
             logger.debug(f"Successfully deleted history file: {filepath}")
             return True
     except Exception as e:
         logger.error(f"Failed to delete history file: {e}")
     return False
+
+
+def _latest_message(filepath: str) -> Optional[dict]:
+    """Return the newest message of a history file, parsing only changed files."""
+    stat = os.stat(filepath)
+    version = (stat.st_mtime_ns, stat.st_size)
+    cached = _summary_cache.get(filepath)
+    if cached and cached[0] == version:
+        return cached[1]
+
+    messages = [m for m in _read_history_file(filepath) if m["role"] != "metadata"]
+    latest = messages[-1] if messages else None
+    _summary_cache[filepath] = (version, latest)
+    return latest
 
 
 def get_history_list(conf_uid: str) -> List[dict]:
@@ -265,26 +315,18 @@ def get_history_list(conf_uid: str) -> List[dict]:
             filepath = os.path.join(conf_dir, filename)
 
             try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    messages = json.load(f)
+                latest_message = _latest_message(filepath)
+                if latest_message is None:
+                    empty_history_uids.append(history_uid)
+                    continue
 
-                    # Filter out metadata for checking if history is empty
-                    actual_messages = [
-                        msg for msg in messages if msg["role"] != "metadata"
-                    ]
-                    if not actual_messages:
-                        empty_history_uids.append(history_uid)
-                        continue
-
-                    latest_message = actual_messages[-1]
-                    history_info = {
+                histories.append(
+                    {
                         "uid": history_uid,
                         "latest_message": latest_message,
-                        "timestamp": (
-                            latest_message["timestamp"] if latest_message else None
-                        ),
+                        "timestamp": latest_message["timestamp"],
                     }
-                    histories.append(history_info)
+                )
             except Exception as e:
                 logger.error(f"Error reading history file {filename}: {e}")
                 continue
@@ -325,8 +367,7 @@ def modify_latest_message(
         return False
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            history_data = json.load(f)
+        history_data = _read_history_file(filepath)
 
         if not history_data:
             logger.warning("History is empty")
@@ -340,8 +381,7 @@ def modify_latest_message(
             return False
 
         latest_message["content"] = new_content
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(history_data, f, ensure_ascii=False, indent=2)
+        _write_history_file(filepath, history_data)
 
         logger.debug(f"Successfully modified latest {role} message")
         return True

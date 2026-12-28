@@ -19,6 +19,11 @@ class ChatGroupManager:
 
     def create_group_for_client(self, client_uid: str) -> str:
         group_id = f"group_{client_uid}"
+        suffix = 1
+        # A former owner's group may still be in use by its remaining members.
+        while group_id in self.groups:
+            suffix += 1
+            group_id = f"group_{client_uid}_{suffix}"
         new_group = Group(group_id=group_id, owner_uid=client_uid, members={client_uid})
         self.groups[group_id] = new_group
         self.client_group_map[client_uid] = group_id
@@ -33,29 +38,24 @@ class ChatGroupManager:
         If inviter is not in a group, create one
         Returns (success, message)
         """
+        if invitee_uid == inviter_uid:
+            return False, "You cannot invite yourself"
+
         # Check if invitee exists in client map (connected)
         if invitee_uid not in self.client_group_map:
             return False, f"Invitee {invitee_uid} does not exist"
 
         # Check if invitee is already in a group
-        if invitee_uid in self.client_group_map and self.client_group_map[invitee_uid]:
+        if self.client_group_map[invitee_uid]:
             return False, f"Invitee {invitee_uid} is already in a group"
 
         # If inviter is not in a group, create one
         inviter_group_id = self.client_group_map.get(inviter_uid)
         if not inviter_group_id:
-            group_id = f"group_{inviter_uid}"
-            new_group = Group(
-                group_id=group_id, owner_uid=inviter_uid, members={inviter_uid}
-            )
-            self.groups[group_id] = new_group
-            self.client_group_map[inviter_uid] = group_id
-            inviter_group_id = group_id
-            logger.info(f"Created new group {group_id} for inviter {inviter_uid}")
+            inviter_group_id = self.create_group_for_client(inviter_uid)
 
         # Add invitee to group
-        group = self.groups[inviter_group_id]
-        group.members.add(invitee_uid)
+        self.groups[inviter_group_id].members.add(invitee_uid)
         self.client_group_map[invitee_uid] = inviter_group_id
 
         logger.info(f"Added client {invitee_uid} to group {inviter_group_id}")
@@ -79,22 +79,25 @@ class ChatGroupManager:
         if remover_uid != group.owner_uid and remover_uid != target_uid:
             return False, "Only group owner or self can remove members"
 
-        # Remove target from group
-        group.members.remove(target_uid)
         self.client_group_map[target_uid] = ""  # Empty string means not in any group
-
-        # If group becomes empty or only has owner, delete it
-        if len(group.members) <= 1:
-            # Remove owner from group too
-            if group.members:
-                owner_uid = next(iter(group.members))
-                group.members.remove(owner_uid)
-                self.client_group_map[owner_uid] = ""
-            del self.groups[target_group_id]
-            logger.info(f"Removed empty group {target_group_id}")
+        self._leave_group(group, target_uid)
 
         logger.info(f"Removed client {target_uid} from group {target_group_id}")
         return True, f"Successfully removed {target_uid} from the group"
+
+    def _leave_group(self, group: Group, client_uid: str) -> None:
+        """Remove a member, then hand over ownership or dissolve the group."""
+        group.members.discard(client_uid)
+        # A group of one is not a group.
+        if len(group.members) <= 1:
+            for member_uid in group.members:
+                self.client_group_map[member_uid] = ""
+            group.members.clear()
+            del self.groups[group.group_id]
+            logger.info(f"Removed empty group {group.group_id}")
+        elif group.owner_uid == client_uid:
+            group.owner_uid = sorted(group.members)[0]
+            logger.info(f"New owner {group.owner_uid} assigned to {group.group_id}")
 
     def remove_client(self, client_uid: str) -> List[str]:
         """
@@ -103,36 +106,13 @@ class ChatGroupManager:
         Returns:
             List[str]: List of remaining group members
         """
-        group_id = self.client_group_map.get(client_uid)
+        group_id = self.client_group_map.pop(client_uid, None)
         if not group_id or group_id not in self.groups:
             return []
 
         group = self.groups[group_id]
         affected_members = list(group.members)
-
-        # Remove client from group
-        if client_uid in group.members:
-            group.members.remove(client_uid)
-        if client_uid in self.client_group_map:
-            del self.client_group_map[client_uid]
-
-        # If client was owner, assign new owner or delete group
-        if group.owner_uid == client_uid:
-            remaining_members = list(group.members)
-            if remaining_members:
-                # Assign new owner
-                new_owner = remaining_members[0]
-                group.owner_uid = new_owner
-                logger.info(f"New owner {new_owner} assigned to group {group_id}")
-            else:
-                # Delete empty group
-                del self.groups[group_id]
-                logger.info(f"Removed empty group {group_id}")
-        # If group becomes empty
-        elif len(group.members) == 0:
-            del self.groups[group_id]
-            logger.info(f"Removed empty group {group_id}")
-
+        self._leave_group(group, client_uid)
         return affected_members
 
     def cleanup_disconnected_clients(self, connected_clients: Set[str]):
@@ -272,16 +252,19 @@ async def handle_client_disconnect(
     # Send updates to remaining group members
     for member_uid in old_group_members:
         if member_uid != client_uid and member_uid in client_connections:
-            await send_group_update(client_connections[member_uid], member_uid)
-            await client_connections[member_uid].send_text(
-                json.dumps(
-                    {
-                        "type": "group-operation-result",
-                        "success": True,
-                        "message": f"Member {client_uid} disconnected",
-                    }
+            try:
+                await send_group_update(client_connections[member_uid], member_uid)
+                await client_connections[member_uid].send_text(
+                    json.dumps(
+                        {
+                            "type": "group-operation-result",
+                            "success": True,
+                            "message": f"Member {client_uid} disconnected",
+                        }
+                    )
                 )
-            )
+            except Exception as e:
+                logger.error(f"Failed to update member {member_uid}: {e}")
 
 
 async def broadcast_to_group(
@@ -291,7 +274,8 @@ async def broadcast_to_group(
     exclude_uid: Optional[str] = None,
 ) -> None:
     """Broadcasts a message to all members in a group except the sender"""
-    for member_uid in group_members:
+    # Copy: members can join or leave while a send is awaited.
+    for member_uid in list(group_members):
         if member_uid != exclude_uid and member_uid in client_connections:
             try:
                 await client_connections[member_uid].send_text(json.dumps(message))

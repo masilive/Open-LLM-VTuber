@@ -1,10 +1,13 @@
-import os
+import asyncio
 import json
+from pathlib import Path
 from typing import Callable
 from loguru import logger
 from fastapi import WebSocket
+from pydantic import ValidationError
 
 from prompts import prompt_loader
+from .utils.redact import redact
 from .live2d_model import Live2dModel
 from .asr.asr_interface import ASRInterface
 from .tts.tts_interface import TTSInterface
@@ -72,130 +75,143 @@ class ServiceContext:
         self.send_text: Callable = None
         self.client_uid: str = None
 
+        # A context closes the agent it created or cloned for itself, never one
+        # it shares with the context it was loaded from.
+        self._owns_agent: bool = False
+        # Everything the current agent was built from.
+        self._agent_signature: str | None = None
+
     def __str__(self):
+        def dump(model) -> str:
+            if model is None:
+                return "None"
+            return json.dumps(redact(model.model_dump()), indent=6, default=str)
+
+        def name(engine) -> str:
+            return type(engine).__name__ if engine else "Not Loaded"
+
+        character = self.character_config
         return (
             f"ServiceContext:\n"
             f"  System Config: {'Loaded' if self.system_config else 'Not Loaded'}\n"
-            f"    Details: {json.dumps(self.system_config.model_dump(), indent=6) if self.system_config else 'None'}\n"
+            f"    Details: {dump(self.system_config)}\n"
             f"  Live2D Model: {self.live2d_model.model_info if self.live2d_model else 'Not Loaded'}\n"
-            f"  ASR Engine: {type(self.asr_engine).__name__ if self.asr_engine else 'Not Loaded'}\n"
-            f"    Config: {json.dumps(self.character_config.asr_config.model_dump(), indent=6) if self.character_config.asr_config else 'None'}\n"
-            f"  TTS Engine: {type(self.tts_engine).__name__ if self.tts_engine else 'Not Loaded'}\n"
-            f"    Config: {json.dumps(self.character_config.tts_config.model_dump(), indent=6) if self.character_config.tts_config else 'None'}\n"
-            f"  LLM Engine: {type(self.agent_engine).__name__ if self.agent_engine else 'Not Loaded'}\n"
-            f"    Agent Config: {json.dumps(self.character_config.agent_config.model_dump(), indent=6) if self.character_config.agent_config else 'None'}\n"
-            f"  VAD Engine: {type(self.vad_engine).__name__ if self.vad_engine else 'Not Loaded'}\n"
-            f"    Agent Config: {json.dumps(self.character_config.vad_config.model_dump(), indent=6) if self.character_config.vad_config else 'None'}\n"
+            f"  ASR Engine: {name(self.asr_engine)}\n"
+            f"    Config: {dump(character and character.asr_config)}\n"
+            f"  TTS Engine: {name(self.tts_engine)}\n"
+            f"    Config: {dump(character and character.tts_config)}\n"
+            f"  LLM Engine: {name(self.agent_engine)}\n"
+            f"    Agent Config: {dump(character and character.agent_config)}\n"
+            f"  VAD Engine: {name(self.vad_engine)}\n"
+            f"    Agent Config: {dump(character and character.vad_config)}\n"
             f"  System Prompt: {self.system_prompt or 'Not Set'}\n"
             f"  MCP Enabled: {'Yes' if self.mcp_client else 'No'}"
         )
 
     # ==== Initializers
 
-    async def _init_mcp_components(self, use_mcpp, enabled_servers):
-        """Initializes MCP components based on configuration, dynamically fetching tool info."""
+    async def _init_mcp_components(
+        self,
+        use_mcpp,
+        enabled_servers,
+        tool_manager: ToolManager | None = None,
+        mcp_prompt: str = "",
+    ):
+        """Initializes MCP components based on configuration.
+
+        Args:
+            use_mcpp: Whether MCP tools are enabled.
+            enabled_servers: Names of the MCP servers to use.
+            tool_manager: Already discovered tools to reuse, which avoids
+                starting every MCP server again for each client.
+            mcp_prompt: Prompt string that belongs to ``tool_manager``.
+        """
         logger.debug(
             f"Initializing MCP components: use_mcpp={use_mcpp}, enabled_servers={enabled_servers}"
         )
 
+        await self._close_mcp_client()
         # Reset MCP components first
-        self.mcp_server_registery = None
+        self.mcp_server_registery = self.mcp_server_registery if use_mcpp else None
         self.tool_manager = None
-        self.mcp_client = None
         self.tool_executor = None
-        self.json_detector = None
         self.mcp_prompt = ""
 
-        if use_mcpp and enabled_servers:
-            # 1. Initialize ServerRegistry
-            self.mcp_server_registery = ServerRegistry()
-            logger.info("ServerRegistry initialized or referenced.")
-
-            # 2. Use ToolAdapter to get the MCP prompt and tools
-            if not self.tool_adapter:
-                logger.error(
-                    "ToolAdapter not initialized before calling _init_mcp_components."
+        if not (use_mcpp and enabled_servers):
+            if use_mcpp:
+                logger.warning(
+                    "use_mcpp is True, but mcp_enabled_servers list is empty. MCP components not initialized."
                 )
-                self.mcp_prompt = "[Error: ToolAdapter not initialized]"
-                return  # Exit if ToolAdapter is mandatory and not initialized
+            else:
+                logger.debug("MCP components not initialized (use_mcpp is False).")
+            return
 
+        if self.mcp_server_registery is None:
+            self.mcp_server_registery = ServerRegistry()
+
+        if tool_manager is not None:
+            self.tool_manager = tool_manager
+            self.mcp_prompt = mcp_prompt
+        elif not self.tool_adapter:
+            logger.error(
+                "ToolAdapter not initialized before calling _init_mcp_components."
+            )
+            self.mcp_prompt = "[Error: ToolAdapter not initialized]"
+            return
+        else:
             try:
                 (
-                    mcp_prompt_string,
+                    self.mcp_prompt,
                     openai_tools,
                     claude_tools,
-                ) = await self.tool_adapter.get_tools(enabled_servers)
-                # Store the generated prompt string
-                self.mcp_prompt = mcp_prompt_string
-                logger.info(
-                    f"Dynamically generated MCP prompt string (length: {len(self.mcp_prompt)})."
-                )
-                logger.info(
-                    f"Dynamically formatted tools - OpenAI: {len(openai_tools)}, Claude: {len(claude_tools)}."
-                )
-
-                # 3. Initialize ToolManager with the fetched formatted tools
-
-                _, raw_tools_dict = await self.tool_adapter.get_server_and_tool_info(
-                    enabled_servers
-                )
+                    raw_tools,
+                ) = await self.tool_adapter.get_tool_bundle(enabled_servers)
                 self.tool_manager = ToolManager(
                     formatted_tools_openai=openai_tools,
                     formatted_tools_claude=claude_tools,
-                    initial_tools_dict=raw_tools_dict,
+                    initial_tools_dict=raw_tools,
                 )
-                logger.info("ToolManager initialized with dynamically fetched tools.")
-
+                logger.info(
+                    f"MCP tools ready - OpenAI: {len(openai_tools)}, Claude: {len(claude_tools)}."
+                )
             except Exception as e:
                 logger.error(
                     f"Failed during dynamic MCP tool construction: {e}", exc_info=True
                 )
-                # Ensure dependent components are not created if construction fails
-                self.tool_manager = None
                 self.mcp_prompt = "[Error constructing MCP tools/prompt]"
 
-            # 4. Initialize MCPClient
-            if self.mcp_server_registery:
-                self.mcp_client = MCPClient(
-                    self.mcp_server_registery, self.send_text, self.client_uid
-                )
-                logger.info("MCPClient initialized for this session.")
-            else:
-                logger.error(
-                    "MCP enabled but ServerRegistry not available. MCPClient not created."
-                )
-                self.mcp_client = None  # Ensure it's None
-
-            # 5. Initialize ToolExecutor
-            if self.mcp_client and self.tool_manager:
-                self.tool_executor = ToolExecutor(self.mcp_client, self.tool_manager)
-                logger.info("ToolExecutor initialized for this session.")
-            else:
-                logger.warning(
-                    "MCPClient or ToolManager not available. ToolExecutor not created."
-                )
-                self.tool_executor = None  # Ensure it's None
-
-            logger.info("StreamJSONDetector initialized for this session.")
-
-        elif use_mcpp and not enabled_servers:
-            logger.warning(
-                "use_mcpp is True, but mcp_enabled_servers list is empty. MCP components not initialized."
-            )
+        self.mcp_client = MCPClient(
+            self.mcp_server_registery, self.send_text, self.client_uid
+        )
+        if self.tool_manager:
+            self.tool_executor = ToolExecutor(self.mcp_client, self.tool_manager)
         else:
-            logger.debug(
-                "MCP components not initialized (use_mcpp is False or no enabled servers)."
-            )
+            logger.warning("ToolManager not available. ToolExecutor not created.")
+
+    async def _close_mcp_client(self) -> None:
+        if not self.mcp_client:
+            return
+        client, self.mcp_client = self.mcp_client, None
+        try:
+            await client.aclose()
+        except Exception as e:
+            logger.error(f"Error closing MCPClient: {e}")
+
+    async def _close_agent(self, agent) -> None:
+        if agent is None or not hasattr(agent, "close"):
+            return
+        try:
+            await agent.close()
+        except Exception as e:
+            logger.error(f"Error closing agent: {e}")
 
     async def close(self):
         """Clean up resources, especially the MCPClient."""
         logger.info("Closing ServiceContext resources...")
-        if self.mcp_client:
-            logger.info(f"Closing MCPClient for context instance {id(self)}...")
-            await self.mcp_client.aclose()
-            self.mcp_client = None
-        if self.agent_engine and hasattr(self.agent_engine, "close"):
-            await self.agent_engine.close()  # Ensure agent resources are also closed
+        await self._close_mcp_client()
+        if self._owns_agent:
+            self._owns_agent = False
+            await self._close_agent(self.agent_engine)
         logger.info("ServiceContext closed.")
 
     async def load_cache(
@@ -213,10 +229,13 @@ class ServiceContext:
         tool_adapter: ToolAdapter | None = None,
         send_text: Callable = None,
         client_uid: str = None,
+        tool_manager: ToolManager | None = None,
+        mcp_prompt: str = "",
     ) -> None:
         """
         Load the ServiceContext with the reference of the provided instances.
-        Pass by reference so no reinitialization will be done.
+        Pass by reference so no reinitialization will be done. The agent and VAD
+        engine give each session its own conversation and detection state.
         """
         if not character_config:
             raise ValueError("character_config cannot be None")
@@ -229,8 +248,7 @@ class ServiceContext:
         self.live2d_model = live2d_model
         self.asr_engine = asr_engine
         self.tts_engine = tts_engine
-        self.vad_engine = vad_engine
-        self.agent_engine = agent_engine
+        self.vad_engine = vad_engine.new_session() if vad_engine else None
         self.translate_engine = translate_engine
         # Load potentially shared components by reference
         self.mcp_server_registery = mcp_server_registery
@@ -239,21 +257,58 @@ class ServiceContext:
         self.client_uid = client_uid
 
         # Initialize session-specific MCP components
+        settings = self.character_config.agent_config.agent_settings.basic_memory_agent
         await self._init_mcp_components(
-            self.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp,
-            self.character_config.agent_config.agent_settings.basic_memory_agent.mcp_enabled_servers,
+            settings.use_mcpp,
+            settings.mcp_enabled_servers,
+            tool_manager=tool_manager,
+            mcp_prompt=mcp_prompt,
         )
 
-        logger.debug(f"Loaded service context with cache: {character_config}")
+        self.agent_engine = (
+            agent_engine.new_session(
+                tool_manager=self.tool_manager, tool_executor=self.tool_executor
+            )
+            if agent_engine
+            else None
+        )
+        # A clone holds its own resources (Hume's socket, for example).
+        self._owns_agent = self.agent_engine is not agent_engine
+        self._agent_signature = self._sign_agent(
+            character_config.agent_config, character_config.persona_prompt
+        )
+
+        logger.debug(f"Loaded service context with cache: {character_config.conf_name}")
 
     async def load_from_config(self, config: Config) -> None:
         """
         Load the ServiceContext with the config.
-        Reinitialize the instances if the config is different.
+        Reinitialize the instances if the config is different. If any step fails,
+        the context keeps its previous configuration.
 
         Parameters:
         - config (Dict): The configuration dictionary.
         """
+        previous_state = dict(self.__dict__)
+        previous_character = (
+            self.character_config.model_copy(deep=True)
+            if self.character_config
+            else None
+        )
+        try:
+            await self._load_from_config(config)
+        except BaseException:
+            if self.agent_engine is not previous_state["agent_engine"]:
+                await self._close_agent(self.agent_engine)
+            self.__dict__.update(previous_state)
+            self.character_config = previous_character
+            raise
+
+        previous_agent = previous_state["agent_engine"]
+        if previous_state["_owns_agent"] and previous_agent is not self.agent_engine:
+            await self._close_agent(previous_agent)
+
+    async def _load_from_config(self, config: Config) -> None:
         if not self.config:
             self.config = config
 
@@ -261,27 +316,36 @@ class ServiceContext:
             self.system_config = config.system_config
 
         if not self.character_config:
-            self.character_config = config.character_config
+            self.character_config = config.character_config.model_copy(deep=True)
+
+        # A chat history belongs to one character.
+        if self.character_config.conf_uid != config.character_config.conf_uid:
+            self.history_uid = ""
 
         # update all sub-configs
 
         # init live2d from character config
         self.init_live2d(config.character_config.live2d_model_name)
 
-        # init asr from character config
-        self.init_asr(config.character_config.asr_config)
+        # Model loading takes seconds; keep other clients responsive.
+        await asyncio.to_thread(self.init_asr, config.character_config.asr_config)
 
         # init tts from character config
-        self.init_tts(config.character_config.tts_config)
+        tts_config = config.character_config.tts_config
+        if tts_config.tts_model == "pyttsx3_tts":
+            # The system speech engine must stay on the thread that created it.
+            self.init_tts(tts_config)
+        else:
+            await asyncio.to_thread(self.init_tts, tts_config)
 
         # init vad from character config
-        self.init_vad(config.character_config.vad_config)
+        await asyncio.to_thread(self.init_vad, config.character_config.vad_config)
 
         # Initialize shared ToolAdapter if it doesn't exist yet
-        if (
-            not self.tool_adapter
-            and config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp
-        ):
+        settings = (
+            config.character_config.agent_config.agent_settings.basic_memory_agent
+        )
+        if not self.tool_adapter and settings.use_mcpp:
             if not self.mcp_server_registery:
                 logger.info(
                     "Initializing shared ServerRegistry within load_from_config."
@@ -291,20 +355,31 @@ class ServiceContext:
             self.tool_adapter = ToolAdapter(server_registery=self.mcp_server_registery)
 
         # Initialize MCP Components before initializing Agent
-        await self._init_mcp_components(
-            config.character_config.agent_config.agent_settings.basic_memory_agent.use_mcpp,
-            config.character_config.agent_config.agent_settings.basic_memory_agent.mcp_enabled_servers,
-        )
+        # The old client is closed only once the whole load has succeeded.
+        previous_client, self.mcp_client = self.mcp_client, None
+        try:
+            await self._init_mcp_components(
+                settings.use_mcpp, settings.mcp_enabled_servers
+            )
 
-        # init agent from character config
-        await self.init_agent(
-            config.character_config.agent_config,
-            config.character_config.persona_prompt,
-        )
+            # init agent from character config
+            await self.init_agent(
+                config.character_config.agent_config,
+                config.character_config.persona_prompt,
+                config.character_config.avatar,
+            )
 
-        self.init_translate(
-            config.character_config.tts_preprocessor_config.translator_config
-        )
+            self.init_translate(
+                config.character_config.tts_preprocessor_config.translator_config
+            )
+        except BaseException:
+            await self._close_mcp_client()
+            self.mcp_client = previous_client
+            raise
+        if previous_client:
+            replacement, self.mcp_client = self.mcp_client, previous_client
+            await self._close_mcp_client()
+            self.mcp_client = replacement
 
         # store typed config references
         self.config = config
@@ -348,6 +423,7 @@ class ServiceContext:
         if vad_config.vad_model is None:
             logger.info("VAD is disabled.")
             self.vad_engine = None
+            self.character_config.vad_config = vad_config
             return
 
         if not self.vad_engine or (self.character_config.vad_config != vad_config):
@@ -361,22 +437,38 @@ class ServiceContext:
         else:
             logger.info("VAD already initialized with the same config.")
 
-    async def init_agent(self, agent_config: AgentConfig, persona_prompt: str) -> None:
+    def _sign_agent(
+        self, agent_config: AgentConfig, persona_prompt: str, avatar: str | None = None
+    ) -> str:
+        """Describe everything an agent is built from, to detect real changes."""
+        if avatar is None:
+            avatar = self.character_config.avatar
+        model = self.live2d_model.live2d_model_name if self.live2d_model else None
+        return json.dumps(
+            [agent_config.model_dump(), persona_prompt, avatar, model],
+            sort_keys=True,
+            default=str,
+        )
+
+    async def init_agent(
+        self,
+        agent_config: AgentConfig,
+        persona_prompt: str,
+        avatar: str | None = None,
+    ) -> None:
         """Initialize or update the LLM engine based on agent configuration."""
         logger.info(f"Initializing Agent: {agent_config.conversation_agent_choice}")
 
-        if (
-            self.agent_engine is not None
-            and agent_config == self.character_config.agent_config
-            and persona_prompt == self.character_config.persona_prompt
-        ):
+        signature = self._sign_agent(agent_config, persona_prompt, avatar)
+        if self.agent_engine is not None and signature == self._agent_signature:
             logger.debug("Agent already initialized with the same config.")
             return
 
         system_prompt = await self.construct_system_prompt(persona_prompt)
 
         # Pass avatar to agent factory
-        avatar = self.character_config.avatar or ""  # Get avatar from config
+        if avatar is None:
+            avatar = self.character_config.avatar
 
         try:
             self.agent_engine = AgentFactory.create_agent(
@@ -386,7 +478,7 @@ class ServiceContext:
                 system_prompt=system_prompt,
                 live2d_model=self.live2d_model,
                 tts_preprocessor_config=self.character_config.tts_preprocessor_config,
-                character_avatar=avatar,
+                character_avatar=avatar or "",
                 system_config=self.system_config.model_dump(),
                 tool_manager=self.tool_manager,
                 tool_executor=self.tool_executor,
@@ -398,17 +490,25 @@ class ServiceContext:
 
             # Save the current configuration
             self.character_config.agent_config = agent_config
-            self.system_prompt = system_prompt
+            self.character_config.persona_prompt = persona_prompt
+            self._agent_signature = signature
+            self._owns_agent = True
 
         except Exception as e:
             logger.error(f"Failed to initialize agent: {e}")
             raise
+
+        self.system_prompt = system_prompt
 
     def init_translate(self, translator_config: TranslatorConfig) -> None:
         """Initialize or update the translation engine based on the configuration."""
 
         if not translator_config.translate_audio:
             logger.debug("Translation is disabled.")
+            self.translate_engine = None
+            self.character_config.tts_preprocessor_config.translator_config = (
+                translator_config
+            )
             return
 
         if (
@@ -455,6 +555,8 @@ class ServiceContext:
             prompt_content = prompt_loader.load_util(prompt_file)
 
             if prompt_name == "live2d_expression_prompt":
+                if not self.live2d_model:
+                    continue
                 prompt_content = prompt_content.replace(
                     "[<insert_emomap_keys>]", self.live2d_model.emo_str
                 )
@@ -492,14 +594,14 @@ class ServiceContext:
                 )
             else:
                 # Load alternative config and merge with base config
-                characters_dir = self.system_config.config_alts_dir
-                file_path = os.path.normpath(
-                    os.path.join(characters_dir, config_file_name)
-                )
-                if not file_path.startswith(characters_dir):
+                characters_dir = Path(self.system_config.config_alts_dir).resolve()
+                file_path = (characters_dir / config_file_name).resolve()
+                if not file_path.is_relative_to(
+                    characters_dir
+                ) or file_path.suffix.lower() not in (".yaml", ".yml"):
                     raise ValueError("Invalid configuration file path")
 
-                alt_config_data = read_yaml(file_path).get("character_config")
+                alt_config_data = read_yaml(str(file_path)).get("character_config")
 
                 # Start with original config data and perform a deep merge
                 new_character_config_data = deep_merge(
@@ -514,16 +616,15 @@ class ServiceContext:
                 new_config = validate_config(new_config)
                 await self.load_from_config(new_config)  # Await the async load
                 logger.debug(f"New config: {self}")
-                logger.debug(
-                    f"New character config: {self.character_config.model_dump()}"
-                )
 
                 # Send responses to client
                 await websocket.send_text(
                     json.dumps(
                         {
                             "type": "set-model-and-conf",
-                            "model_info": self.live2d_model.model_info,
+                            "model_info": self.live2d_model.model_info
+                            if self.live2d_model
+                            else None,
                             "conf_name": self.character_config.conf_name,
                             "conf_uid": self.character_config.conf_uid,
                         }
@@ -546,17 +647,22 @@ class ServiceContext:
                 )
 
         except Exception as e:
-            logger.error(f"Error switching configuration: {e}")
+            # Validation messages quote the config, which may hold API keys.
+            reason = (
+                "invalid configuration, see the server log"
+                if isinstance(e, ValidationError)
+                else str(e)
+            )
+            logger.error(f"Error switching configuration: {reason}")
             logger.debug(self)
             await websocket.send_text(
                 json.dumps(
                     {
                         "type": "error",
-                        "message": f"Error switching configuration: {str(e)}",
+                        "message": f"Error switching configuration: {reason}",
                     }
                 )
             )
-            raise e
 
 
 def deep_merge(dict1, dict2):

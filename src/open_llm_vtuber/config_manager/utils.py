@@ -9,6 +9,7 @@ import chardet
 from loguru import logger
 
 from .main import Config
+from ..utils.redact import redact
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -68,9 +69,11 @@ def validate_config(config_data: dict) -> Config:
     try:
         return Config(**config_data)
     except ValidationError as e:
-        logger.critical(f"Error validating configuration: {e}")
+        # Pydantic embeds input values in its messages, which may be secrets.
+        problems = e.errors(include_input=False, include_url=False)
+        logger.critical(f"Error validating configuration: {problems}")
         logger.error("Configuration data:")
-        logger.error(config_data)
+        logger.error(redact(config_data))
         raise e
 
 
@@ -140,35 +143,32 @@ def scan_config_alts_directory(config_alts_dir: str) -> list[dict]:
     config_files = []
 
     # Add default config first
-    default_config = read_yaml("conf.yaml")
     config_files.append(
-        {
-            "filename": "conf.yaml",
-            "name": default_config.get("character_config", {}).get(
-                "conf_name", "conf.yaml"
-            )
-            if default_config
-            else "conf.yaml",
-        }
+        {"filename": "conf.yaml", "name": _display_name("conf.yaml", "conf.yaml")}
     )
 
     # Scan other configs
     for root, _, files in os.walk(config_alts_dir):
         for file in files:
             if file.endswith(".yaml"):
-                config: dict = read_yaml(os.path.join(root, file))
+                path = os.path.join(root, file)
+                # Relative to the directory so nested files can be switched to.
+                filename = Path(os.path.relpath(path, config_alts_dir)).as_posix()
                 config_files.append(
-                    {
-                        "filename": file,
-                        "name": config.get("character_config", {}).get(
-                            "conf_name", file
-                        )
-                        if config
-                        else file,
-                    }
+                    {"filename": filename, "name": _display_name(path, filename)}
                 )
     logger.debug(f"Found config files: {config_files}")
     return config_files
+
+
+def _display_name(path: str, fallback: str) -> str:
+    """Return a config file's ``conf_name``, or ``fallback`` if it is unreadable."""
+    try:
+        config = read_yaml(path)
+        return config.get("character_config", {}).get("conf_name", fallback)
+    except Exception as e:
+        logger.warning(f"Skipping display name of unreadable config {path}: {e}")
+        return fallback
 
 
 def scan_bg_directory() -> list[str]:
@@ -176,6 +176,7 @@ def scan_bg_directory() -> list[str]:
     bg_dir = "backgrounds"
     for root, _, files in os.walk(bg_dir):
         for file in files:
-            if file.endswith((".jpg", ".jpeg", ".png", ".gif")):
-                bg_files.append(file)
+            if file.lower().endswith((".jpg", ".jpeg", ".png", ".gif")):
+                path = os.path.join(root, file)
+                bg_files.append(Path(os.path.relpath(path, bg_dir)).as_posix())
     return bg_files

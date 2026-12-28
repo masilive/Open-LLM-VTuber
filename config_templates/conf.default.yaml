@@ -3,6 +3,11 @@ system_config:
   conf_version: 'v1.2.1'
   host: 'localhost' # use 0.0.0.0 if you want other devices to access this page
   port: 12393
+  # Extra web origins allowed to connect, e.g. "https://vtuber.example.com".
+  # This server's own pages, localhost pages and the desktop client are always allowed.
+  allowed_origins: []
+  # Set enable_proxy to true to serve /proxy-ws for live-chat bridges.
+  enable_proxy: false
   # New setting for alternative configurations
   config_alts_dir: 'characters'
   # Tool prompts that will be appended to the persona prompt
