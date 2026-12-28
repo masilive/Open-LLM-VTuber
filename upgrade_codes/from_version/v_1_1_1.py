@@ -1,119 +1,113 @@
 import copy
-import yaml
+from pathlib import Path
+
+from upgrade_codes.upgrade_core.file_utils import dump_yaml, load_mapping, plain_load
+
+DEPRECATED_MODELS = frozenset(
+    {
+        "other_unit_90001",
+        "player_unit_00003",
+        "mashiro",
+        "shizuku-local",
+        "shizuku",
+    }
+)
+MAO_PRO_URL = "/live2d-models/mao_pro/runtime/mao_pro.model3.json"
+CHARACTER_FIELDS = (
+    "avatar",
+    "character_name",
+    "conf_name",
+    "conf_uid",
+    "live2d_model_name",
+)
 
 
 class to_v_1_2_1:
-    def __init__(self, old_model_list, conf_yaml_path, language):
+    def __init__(self, conf_yaml_path, language):
         """
-        :param old_model_list: list of dicts (each representing a Live2D model config)
         :param conf_yaml_path: path to conf.yaml that should be upgraded
         :param language: language of the configuration ("zh" or "en")
         """
-        self.old_models = old_model_list
         self.conf_yaml_path = conf_yaml_path
         self.language = language
 
         # Configuration migration mapping table (language-specific)
-        self.migration_map = {
-            "zh": {
-                "shizuku.png": "mao.png",
-                "Shizuku": "Mao",
-                "shizuku-local": "mao_pro",
-                "shizuku-local-001": "mao_pro_001",
-                "distil-medium.en": "large-v3-turbo",
-                "en": "zh",
-                "v1.1.1": "v1.2.1",
-                "v1.2.0": "v1.2.1",
-            },
-            "en": {
-                "shizuku.png": "mao.png",
-                "Shizuku": "Mao",
-                "shizuku-local": "mao_pro",
-                "shizuku-local-001": "mao_pro_001",
-                "distil-medium.en": "large-v3-turbo",
-                "v1.1.1": "v1.2.1",
-                "v1.2.0": "v1.2.1",
-            },
+        shared = {
+            "shizuku.png": "mao.png",
+            "Shizuku": "Mao",
+            "shizuku-local": "mao_pro",
+            "shizuku-local-001": "mao_pro_001",
+            "distil-medium.en": "large-v3-turbo",
+            "v1.1.1": "v1.2.1",
+            "v1.2.0": "v1.2.1",
         }
+        self.migration_map = {"zh": {**shared, "en": "zh"}, "en": shared}
 
-    def upgrade(self):
-        """
-        Return upgraded model_dict structure including 'models' list and new version
-        And perform in-place upgrade of conf.yaml
-        """
-        upgraded_models = self._upgrade_live2d_models(self.old_models)
-        self._upgrade_conf_yaml()
-        return upgraded_models
+    def upgrade_models(self, old_model_list: list) -> list:
+        """Return the upgraded model_dict.json entries.
 
-    def _upgrade_live2d_models(self, old_model_list: list) -> list:
-        deprecated = {
-            "other_unit_90001",
-            "player_unit_00003",
-            "mashiro",
-            "shizuku-local",
-            "shizuku",
-        }
-        upgrades = {"mao_pro"}
+        Deprecated entries are dropped only when their model file is gone.
+        """
         new_models = []
-
         for model in old_model_list:
             name = model.get("name")
-            if name in deprecated:
+            if name in DEPRECATED_MODELS and not self._model_file_exists(model):
                 continue
 
             upgraded = copy.deepcopy(model)
-
-            if name in upgrades:
-                if name == "mao_pro":
-                    upgraded["url"] = (
-                        "/live2d-models/mao_pro/runtime/mao_pro.model3.json"
-                    )
-                    upgraded["kScale"] = 0.5
-
+            if name == "mao_pro" and upgraded.get("url") != MAO_PRO_URL:
+                upgraded["url"] = MAO_PRO_URL
+                upgraded["kScale"] = 0.5
             new_models.append(upgraded)
-
         return new_models
 
-    def _upgrade_conf_yaml(self):
-        try:
-            with open(self.conf_yaml_path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+    @staticmethod
+    def _model_file_exists(model: dict) -> bool:
+        url = model.get("url")
+        return isinstance(url, str) and Path(url.lstrip("/")).is_file()
 
-            # Update system version number
-            if "system_config" in data and isinstance(data["system_config"], dict):
-                data["system_config"]["conf_version"] = "v1.2.1"
+    def upgraded_config(self):
+        """Return the migrated conf.yaml text and the data it must contain.
 
-            # Update VAD config
-            vad_config = data.get("character_config", {}).get("vad_config", {})
-            if vad_config.get("vad_model") == "silero_vad":
-                vad_config["vad_model"] = None
+        Comments, quoting and keys the migration does not know are preserved.
+        """
+        data, text = load_mapping(self.conf_yaml_path)
+        expected = plain_load(text)
+        self._migrate(data)
+        self._migrate(expected)
+        return dump_yaml(data), expected
 
-            # Update role-related configurations
-            char_config = data.get("character_config", {})
-            self._migrate_field(char_config, "avatar")
-            self._migrate_field(char_config, "character_name")
-            self._migrate_field(char_config, "conf_name")
-            self._migrate_field(char_config, "conf_uid")
-            self._migrate_field(char_config, "live2d_model_name")
+    def _migrate(self, data: dict) -> None:
+        system_config = data.get("system_config")
+        if isinstance(system_config, dict):
+            self._set(system_config, "conf_version", "v1.2.1")
 
-            # Update ASR config
-            asr_config = char_config.get("asr_config", {}).get("faster_whisper", {})
-            self._migrate_field(asr_config, "model_path")
+        character = data.get("character_config")
+        if not isinstance(character, dict):
+            return
+        vad_config = character.get("vad_config")
+        if isinstance(vad_config, dict) and vad_config.get("vad_model") == "silero_vad":
+            vad_config["vad_model"] = None
 
-            if self.language == "zh":
-                self._migrate_field(asr_config, "language")
+        for field in CHARACTER_FIELDS:
+            self._migrate_field(character, field)
 
-            with open(self.conf_yaml_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(
-                    data, f, allow_unicode=True, sort_keys=False, default_style="'"
-                )  # Auto formatting with '
+        asr_config = character.get("asr_config")
+        if isinstance(asr_config, dict):
+            whisper = asr_config.get("faster_whisper")
+            if isinstance(whisper, dict):
+                self._migrate_field(whisper, "model_path")
+                if self.language == "zh":
+                    self._migrate_field(whisper, "language")
 
-        except Exception as e:
-            raise RuntimeError(f"Failed to upgrade conf.yaml: {e}")
+    @staticmethod
+    def _set(section: dict, field: str, value: str) -> None:
+        current = section.get(field)
+        # Keep the quoting style of the value being replaced.
+        section[field] = type(current)(value) if isinstance(current, str) else value
 
-    def _migrate_field(self, config_section: dict, field_name: str):
-        if field_name in config_section:
-            current_value = config_section[field_name]
-            lang_map = self.migration_map.get(self.language, {})
-            new_value = lang_map.get(current_value, current_value)
-            config_section[field_name] = new_value
+    def _migrate_field(self, section: dict, field: str) -> None:
+        current = section.get(field)
+        replacements = self.migration_map.get(self.language, {})
+        if isinstance(current, str) and current in replacements:
+            self._set(section, field, replacements[current])

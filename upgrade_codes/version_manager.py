@@ -1,8 +1,17 @@
 import json
 from pathlib import Path
+
 from packaging.version import parse as parse_version
-from upgrade_codes.upgrade_core.constants import USER_CONF, UPGRADE_TEXTS
+
 from upgrade_codes.from_version.v_1_1_1 import to_v_1_2_1
+from upgrade_codes.upgrade_core.constants import MODEL_DICT, USER_CONF, UPGRADE_TEXTS
+from upgrade_codes.upgrade_core.file_utils import (
+    ConfigError,
+    backup_file,
+    read_text,
+    write_text_atomic,
+    write_yaml_checked,
+)
 
 
 class VersionUpgradeManager:
@@ -54,6 +63,12 @@ class VersionUpgradeManager:
         """
         Perform the upgrade process starting from current_version.
         If a matching version range is found, run the corresponding upgrade module.
+
+        Returns:
+            The resulting version, or current_version if nothing applies.
+
+        Raises:
+            ConfigError: If a file cannot be read or safely rewritten.
         """
         task = self.resolve_upgrade_task(current_version)
         if not task:
@@ -62,33 +77,45 @@ class VersionUpgradeManager:
             )
             return current_version
 
-        from_version, to_version, module = task
+        _, to_version, module = task
         self.logger.info(
             self.log_texts["upgrading_path"].format(
                 from_version=current_version, to_version=to_version
             )
         )
-        upgraded_version = current_version
+        migration = module(self.user_config, self.language)
+        # Read everything before writing anything.
+        config_text, expected = migration.upgraded_config()
+        model_path = Path(MODEL_DICT)
+        models = self._load_models(model_path)
 
-        try:
-            model_path = Path("model_dict.json")
-            with open(model_path, "r", encoding="utf-8") as f:
-                model_dict = json.load(f)
-
-            if isinstance(model_dict, list):
-                new_data = module(model_dict, self.user_config, self.language).upgrade()
-                with open(model_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        new_data, f, indent=self.indent_spaces, ensure_ascii=False
-                    )
-
-                upgraded_version = to_version
-                self.logger.info(
-                    self.log_texts["upgrade_success"].format(language=self.language)
+        if models is not None:
+            upgraded = migration.upgrade_models(models)
+            if upgraded != models:
+                backup_file(model_path)
+                write_text_atomic(
+                    model_path,
+                    json.dumps(upgraded, indent=self.indent_spaces, ensure_ascii=False)
+                    + "\n",
                 )
-            else:
-                self.logger.info(self.log_texts["already_latest"])
-        except Exception as e:
-            self.logger.error(self.log_texts["upgrade_error"].format(error=e))
+        # conf.yaml carries the version, so it is written last.
+        write_yaml_checked(self.user_config, config_text, expected)
+        self.logger.info(
+            self.log_texts["upgrade_success"].format(language=self.language)
+        )
+        return to_version
 
-        return upgraded_version
+    def _load_models(self, model_path: Path) -> list | None:
+        if not model_path.exists():
+            self.logger.warning(self.log_texts["model_dict_not_found"])
+            return None
+        try:
+            models = json.loads(read_text(model_path))
+        except ValueError as e:
+            raise ConfigError(
+                self.log_texts["model_dict_read_error"].format(error=e)
+            ) from e
+        if not isinstance(models, list):
+            self.logger.info(self.log_texts["already_latest"])
+            return None
+        return models
