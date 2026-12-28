@@ -1,11 +1,22 @@
-# User config & backup
+# Version control and editor/agent state
+**/.git
+**/.gitignore
+.github/
+.devin/
+.cursor/
+.gemini/
+.evidence/
+.vscode/
+/.idea/
+
+# User config & backups
 /conf.yaml
+/conf.yaml.*
+config_backups/
 # Avatars
 # avatars/*
 # Backgrounds
 # backgrounds/*
-
-/conf.yaml.backup
 
 # Default templates retained
 !/config_templates/**
@@ -15,30 +26,35 @@ live2d-models/*
 !live2d-models/mao_pro/**
 !live2d-models/shizuku/**
 
-# Characters
+# Characters - only the bundled ones
 characters/*
-# All default characters tracked via git
-
-
+!characters/README.md
+!characters/en_*.yaml
+!characters/zh_*.yaml
 
 # System files
-.DS_Store
+**/.DS_Store
 
-# Python cache
-__pycache__/
-*.pyc
-
-# IDE & local files
-/.idea/
+# Python cache and test output
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+tests/
+benchmarks/
 lab.py
 
 # Virtual envs
-.venv/
+**/.venv/
 .conda/
 conda/
 
 # API keys, secrets
-.env
+**/.env
 api_keys.py
 src/open_llm_vtuber/llm/user_credentials.json
 

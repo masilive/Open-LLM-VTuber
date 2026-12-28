@@ -1,0 +1,211 @@
+name: Docker Build & Push
+
+# Images are published by the upstream repository. Elsewhere this only builds,
+# unless the repository variable PUBLISH_DOCKER is "true". Docker Hub is used
+# only if DOCKERHUB_IMAGE is set (upstream has a default) with the
+# DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+      - "*.*.*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.image.outputs.publish }}
+      dockerhub_image: ${{ steps.image.outputs.dockerhub_image }}
+      ghcr_image: ${{ steps.image.outputs.ghcr_image }}
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+    steps:
+      - name: Resolve image names
+        id: image
+        shell: bash
+        env:
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || (github.repository_owner == 'Open-LLM-VTuber' && 'openllmvtuber/open-llm-vtuber') || '' }}
+          GHCR_IMAGE: ${{ vars.GHCR_IMAGE }}
+          PUBLISH: ${{ github.event_name != 'pull_request' && (github.repository_owner == 'Open-LLM-VTuber' || vars.PUBLISH_DOCKER == 'true') }}
+        run: |
+          ghcr_image="${GHCR_IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
+          {
+            echo "publish=${PUBLISH}"
+            echo "dockerhub_image=${DOCKERHUB_IMAGE}"
+            echo "ghcr_image=${ghcr_image}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Docker image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            ${{ steps.image.outputs.dockerhub_image }}
+            ${{ steps.image.outputs.ghcr_image }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+  build:
+    name: Build only (${{ matrix.platform }})
+    needs: meta
+    if: needs.meta.outputs.publish != 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-latest
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: dockerfile
+          platforms: linux/${{ matrix.platform }}
+          push: false
+          outputs: type=cacheonly
+
+  publish:
+    name: Build and push (${{ matrix.platform }})
+    needs: meta
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-latest
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to Docker Hub
+        if: needs.meta.outputs.dockerhub_image != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare temporary arch tags
+        id: temp-tags
+        shell: bash
+        env:
+          DOCKERHUB_IMAGE: ${{ needs.meta.outputs.dockerhub_image }}
+          GHCR_IMAGE: ${{ needs.meta.outputs.ghcr_image }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          ref_slug="$(echo "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_.-]/-/g')"
+          suffix="tmp-${ref_slug}-${PLATFORM}"
+          {
+            echo "tags<<EOF"
+            for image in "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"; do
+              [ -n "$image" ] && echo "${image}:${suffix}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: dockerfile
+          platforms: linux/${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.temp-tags.outputs.tags }}
+          labels: ${{ needs.meta.outputs.labels }}
+
+  manifest:
+    needs: [meta, publish]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Login to Docker Hub
+        if: needs.meta.outputs.dockerhub_image != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Create and push multi-arch manifests
+        shell: bash
+        env:
+          TAGS: ${{ needs.meta.outputs.tags }}
+        run: |
+          ref_slug="$(echo "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_.-]/-/g')"
+          suffix_base="tmp-${ref_slug}"
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            base="${tag%:*}"
+            docker buildx imagetools create \
+              --tag "$tag" \
+              "${base}:${suffix_base}-amd64" \
+              "${base}:${suffix_base}-arm64"
+          done <<< "$TAGS"

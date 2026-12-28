@@ -81,3 +81,9 @@ private/
 mcp_servers.json
 
 .vscode/
+
+# Test coverage data
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
