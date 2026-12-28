@@ -71,11 +71,11 @@ def compare_yaml_values(dict1, dict2):
     return differences
 
 
-if __name__ == "__main__":
+def main(path1=conf1, path2=conf2):
     yaml = YAML(typ="safe")
     with (
-        open(conf1, "r", encoding="utf-8") as f1,
-        open(conf2, "r", encoding="utf-8") as f2,
+        open(path1, "r", encoding="utf-8") as f1,
+        open(path2, "r", encoding="utf-8") as f2,
     ):
         config1 = yaml.load(f1)
         config2 = yaml.load(f2)
@@ -88,13 +88,17 @@ if __name__ == "__main__":
     else:
         print("❌ 不一致:")
         if only_in_1:
-            print(f"仅在 {conf1} 中存在的 key ({len(only_in_1)} 个):")
+            print(f"仅在 {path1} 中存在的 key ({len(only_in_1)} 个):")
             for key in sorted(only_in_1):
                 print(f"  - {key}")
         if only_in_2:
-            print(f"\n仅在 {conf2} 中存在的 key ({len(only_in_2)} 个):")
+            print(f"\n仅在 {path2} 中存在的 key ({len(only_in_2)} 个):")
             for key in sorted(only_in_2):
                 print(f"  - {key}")
 
     # Compare differences in values.
-    diff_count = compare_yaml_values(config1, config2)
+    return compare_yaml_values(config1, config2)
+
+
+if __name__ == "__main__":
+    main()

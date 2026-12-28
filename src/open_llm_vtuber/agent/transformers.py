@@ -3,7 +3,7 @@ from functools import wraps
 from .output_types import Actions, SentenceOutput, DisplayText
 from ..utils.tts_preprocessor import tts_filter as filter_text
 from ..live2d_model import Live2dModel
-from ..config_manager import TTSPreprocessorConfig
+from ..config_manager import TranslatorConfig, TTSPreprocessorConfig
 from ..utils.sentence_divider import SentenceDivider
 from ..utils.sentence_divider import SentenceWithTags, TagState
 from loguru import logger
@@ -43,10 +43,7 @@ def sentence_divider(
 
             # Process the mixed stream using the updated SentenceDivider
             async for item in divider.process_stream(stream_from_func):
-                if isinstance(item, SentenceWithTags):
-                    logger.debug(f"sentence_divider yielding sentence: {item}")
-                elif isinstance(item, dict):
-                    logger.debug(f"sentence_divider yielding dict: {item}")
+                logger.debug(f"sentence_divider yielding: {item}")
                 yield item  # Yield either SentenceWithTags or dict
             # Flushing is handled within divider.process_stream
 
@@ -79,7 +76,7 @@ def actions_extractor(live2d_model: Live2dModel):
                     sentence = item
                     actions = Actions()
                     # Only extract emotions for non-tag text
-                    if not any(
+                    if live2d_model and not any(
                         tag.state in [TagState.START, TagState.END]
                         for tag in sentence.tags
                     ):
@@ -177,7 +174,12 @@ def tts_filter(
             *args, **kwargs
         ) -> AsyncIterator[Union[SentenceOutput, Dict[str, Any]]]:  # Yield type hint
             stream = func(*args, **kwargs)
-            config = tts_preprocessor_config or TTSPreprocessorConfig()
+            config = tts_preprocessor_config or TTSPreprocessorConfig(
+                remove_special_char=True,
+                translator_config=TranslatorConfig(
+                    translate_audio=False, translate_provider="deeplx"
+                ),
+            )
 
             async for item in stream:
                 if (

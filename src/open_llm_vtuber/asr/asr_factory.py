@@ -36,6 +36,7 @@ class ASRFactory:
                 device=kwargs.get("device"),
                 language=kwargs.get("language"),
                 use_itn=kwargs.get("use_itn"),
+                disable_update=kwargs.get("disable_update", True),
                 # sample_rate=kwargs.get("sample_rate"),
             )
         elif system_name == "azure_asr":

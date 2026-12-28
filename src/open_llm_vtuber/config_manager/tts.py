@@ -1,5 +1,5 @@
 # config_manager/tts.py
-from pydantic import ValidationInfo, Field, model_validator
+from pydantic import Field, model_validator
 from typing import Literal, Optional, Dict, ClassVar
 from .i18n import I18nMixin, Description
 
@@ -680,6 +680,10 @@ class CartesiaTTSConfig(I18nMixin):
     }
 
 
+class Pyttsx3TTSConfig(I18nMixin):
+    """pyttsx3 uses the system voices and has no options."""
+
+
 class TTSConfig(I18nMixin):
     """Configuration for Text-to-Speech."""
 
@@ -702,6 +706,7 @@ class TTSConfig(I18nMixin):
         "elevenlabs_tts",
         "cartesia_tts",
         "piper_tts",
+        "pyttsx3_tts",
     ] = Field(..., alias="tts_model")
 
     azure_tts: Optional[AzureTTSConfig] = Field(None, alias="azure_tts")
@@ -726,6 +731,7 @@ class TTSConfig(I18nMixin):
     elevenlabs_tts: ElevenLabsTTSConfig | None = Field(None, alias="elevenlabs_tts")
     cartesia_tts: CartesiaTTSConfig | None = Field(None, alias="cartesia_tts")
     piper_tts: Optional[PiperTTSConfig] = Field(None, alias="piper_tts")
+    pyttsx3_tts: Optional[Pyttsx3TTSConfig] = Field(None, alias="pyttsx3_tts")
 
     DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
         "tts_model": Description(
@@ -769,48 +775,20 @@ class TTSConfig(I18nMixin):
             en="Configuration for Cartesia TTS", zh="Cartesia TTS 配置"
         ),
         "piper_tts": Description(en="Configuration for Piper TTS", zh="Piper TTS 配置"),
+        "pyttsx3_tts": Description(
+            en="Configuration for pyttsx3 TTS (no options)",
+            zh="pyttsx3 TTS 配置（无选项）",
+        ),
     }
 
     @model_validator(mode="after")
-    def check_tts_config(cls, values: "TTSConfig", info: ValidationInfo):
-        tts_model = values.tts_model
-
-        # Only validate the selected TTS model
-        if tts_model == "azure_tts" and values.azure_tts is not None:
-            values.azure_tts.model_validate(values.azure_tts.model_dump())
-        elif tts_model == "bark_tts" and values.bark_tts is not None:
-            values.bark_tts.model_validate(values.bark_tts.model_dump())
-        elif tts_model == "edge_tts" and values.edge_tts is not None:
-            values.edge_tts.model_validate(values.edge_tts.model_dump())
-        elif tts_model == "cosyvoice_tts" and values.cosyvoice_tts is not None:
-            values.cosyvoice_tts.model_validate(values.cosyvoice_tts.model_dump())
-        elif tts_model == "cosyvoice2_tts" and values.cosyvoice2_tts is not None:
-            values.cosyvoice2_tts.model_validate(values.cosyvoice2_tts.model_dump())
-        elif tts_model == "melo_tts" and values.melo_tts is not None:
-            values.melo_tts.model_validate(values.melo_tts.model_dump())
-        elif tts_model == "coqui_tts" and values.coqui_tts is not None:
-            values.coqui_tts.model_validate(values.coqui_tts.model_dump())
-        elif tts_model == "x_tts" and values.x_tts is not None:
-            values.x_tts.model_validate(values.x_tts.model_dump())
-        elif tts_model == "gpt_sovits_tts" and values.gpt_sovits_tts is not None:
-            values.gpt_sovits_tts.model_validate(values.gpt_sovits_tts.model_dump())
-        elif tts_model == "fish_api_tts" and values.fish_api_tts is not None:
-            values.fish_api_tts.model_validate(values.fish_api_tts.model_dump())
-        elif tts_model == "sherpa_onnx_tts" and values.sherpa_onnx_tts is not None:
-            values.sherpa_onnx_tts.model_validate(values.sherpa_onnx_tts.model_dump())
-        elif tts_model == "siliconflow_tts" and values.siliconflow_tts is not None:
-            values.siliconflow_tts.model_validate(values.siliconflow_tts.model_dump())
-        elif tts_model == "openai_tts" and values.openai_tts is not None:
-            values.openai_tts.model_validate(values.openai_tts.model_dump())
-        elif tts_model == "spark_tts" and values.spark_tts is not None:
-            values.spark_tts.model_validate(values.spark_tts.model_dump())
-        elif tts_model == "minimax_tts" and values.minimax_tts is not None:
-            values.minimax_tts.model_validate(values.minimax_tts.model_dump())
-        elif tts_model == "elevenlabs_tts" and values.elevenlabs_tts is not None:
-            values.elevenlabs_tts.model_validate(values.elevenlabs_tts.model_dump())
-        elif tts_model == "cartesia_tts" and values.cartesia_tts is not None:
-            values.cartesia_tts.model_validate(values.cartesia_tts.model_dump())
-
-        elif tts_model == "piper_tts" and values.piper_tts is not None:
-            values.piper_tts.model_validate(values.piper_tts.model_dump())
-        return values
+    def check_selected_engine(self) -> "TTSConfig":
+        """Require the settings section of the selected engine."""
+        if self.tts_model == "pyttsx3_tts" and self.pyttsx3_tts is None:
+            self.pyttsx3_tts = Pyttsx3TTSConfig()
+        if getattr(self, self.tts_model) is None:
+            raise ValueError(
+                f"tts_config.tts_model is '{self.tts_model}' but the "
+                f"'{self.tts_model}' section is missing"
+            )
+        return self

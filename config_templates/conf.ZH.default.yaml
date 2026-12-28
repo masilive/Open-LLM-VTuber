@@ -9,6 +9,11 @@ system_config:
   conf_version: 'v1.2.1' # 配置文件版本
   host: 'localhost' # 服务器监听的地址，'0.0.0.0' 表示监听所有网络接口；如果需要安全，可以使用 '127.0.0.1'（仅本地访问）
   port: 12393 # 服务器监听的端口
+  # 额外允许连接的网页来源，例如 "https://vtuber.example.com"。
+  # 本服务器提供的页面、localhost 页面和桌面客户端始终允许。
+  allowed_origins: []
+  # 如需直播弹幕桥接使用 /proxy-ws，请将 enable_proxy 设为 true。
+  enable_proxy: false
   config_alts_dir: 'characters' # 用于存放替代配置的目录
   tool_prompts: # 要插入到角色提示词中的工具提示词
     live2d_expression_prompt: 'live2d_expression_prompt' # 将追加到系统提示末尾，让 LLM（大型语言模型）包含控制面部表情的关键字。支持的关键字将自动加载到 `[<insert_emomap_keys>]` 的位置。

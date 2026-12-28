@@ -1,5 +1,6 @@
 from typing import Union, List, Dict, Any, Optional
 import asyncio
+from contextlib import suppress
 import json
 from loguru import logger
 import numpy as np
@@ -10,6 +11,7 @@ from .conversation_utils import (
     send_conversation_start_signals,
     process_user_input,
     finalize_conversation_turn,
+    send_conversation_end_signal,
     cleanup_conversation,
     EMOJI_LIST,
 )
@@ -58,6 +60,12 @@ async def process_single_conversation(
         input_text = await process_user_input(
             user_input, context.asr_engine, websocket_send
         )
+
+        if not (input_text or "").strip() and not images:
+            # Silence or an empty message: there is nothing to answer.
+            logger.info("Ignoring empty input")
+            await send_conversation_end_signal(websocket_send, None, session_emoji)
+            return full_response
 
         # Create batch input
         batch_input = create_batch_input(
@@ -130,7 +138,7 @@ async def process_single_conversation(
                 json.dumps(
                     {
                         "type": "error",
-                        "message": f"Error processing agent response: {str(e)}",
+                        "message": "Error processing agent response. See the server logs for details.",
                     }
                 )
             )
@@ -143,7 +151,9 @@ async def process_single_conversation(
             client_uid=client_uid,
         )
 
-        if context.history_uid and full_response:  # Check full_response before storing
+        # A provider error message is shown to the user but is not a reply.
+        failed = getattr(context.agent_engine, "last_response_failed", False)
+        if context.history_uid and full_response and not failed:
             store_message(
                 conf_uid=context.character_config.conf_uid,
                 history_uid=context.history_uid,
@@ -160,10 +170,18 @@ async def process_single_conversation(
         logger.info(f"🤡👍 Conversation {session_emoji} cancelled because interrupted.")
         raise
     except Exception as e:
-        logger.error(f"Error in conversation chain: {e}")
-        await websocket_send(
-            json.dumps({"type": "error", "message": f"Conversation error: {str(e)}"})
-        )
+        logger.exception(f"Error in conversation chain: {e}")
+        # The socket may be what failed; keep the original error.
+        with suppress(Exception):
+            await websocket_send(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "message": "Conversation error. See the server logs for details.",
+                    }
+                )
+            )
+            await send_conversation_end_signal(websocket_send, None, session_emoji)
         raise
     finally:
         cleanup_conversation(tts_manager, session_emoji)

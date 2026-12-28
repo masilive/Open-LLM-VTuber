@@ -14,6 +14,17 @@ from .types import ToolCallObject
 from .mcp_client import MCPClient
 from .tool_manager import ToolManager
 
+# Keeps one verbose tool from filling the model's context window.
+MAX_TOOL_RESULT_CHARS = 20_000
+
+
+def _truncate(text: str) -> str:
+    """Cap tool output at ``MAX_TOOL_RESULT_CHARS`` and say what was dropped."""
+    dropped = len(text) - MAX_TOOL_RESULT_CHARS
+    if dropped <= 0:
+        return text
+    return f"{text[:MAX_TOOL_RESULT_CHARS]}\n[truncated {dropped} characters]"
+
 
 class ToolExecutor:
     def __init__(
@@ -41,8 +52,11 @@ class ToolExecutor:
             tool_name = call.function.name
             tool_id = call.id
             try:
-                tool_input = json.loads(call.function.arguments)
-            except json.JSONDecodeError:
+                # Some providers send "" for a tool that takes no arguments.
+                tool_input = json.loads(call.function.arguments or "{}")
+                if not isinstance(tool_input, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
+            except ValueError:
                 logger.error(
                     f"Failed to decode OpenAI tool arguments for '{tool_name}'"
                 )
@@ -129,27 +143,30 @@ class ToolExecutor:
         for item in data:
             server = item.get("mcp_server")
             tool_name = item.get("tool")
-            arguments_str = item.get("arguments")
-            if all([server, tool_name, arguments_str]):
-                try:
-                    args_dict = json.loads(arguments_str)
-                    parsed_tools.append(
-                        {
-                            "name": tool_name,
-                            "server": server,
-                            "args": args_dict,
-                            "id": f"prompt_tool_{len(parsed_tools)}",
-                        }
-                    )
-                    logger.info(f"Parsed tool call from prompt JSON: {tool_name}")
-                except json.JSONDecodeError:
-                    logger.error(
-                        "Failed to decode arguments JSON in prompt mode tool call"
-                    )
-                except Exception as e:
-                    logger.error(f"Error processing prompt mode tool dict: {e}")
-            else:
+            arguments = item.get("arguments")
+            if not (server and tool_name):
                 logger.warning("Skipping invalid tool structure in prompt mode JSON")
+                continue
+            # Models send the arguments as an object or as a JSON string.
+            try:
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments or "{}")
+                elif arguments is None:
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments is not an object")
+            except ValueError:
+                logger.error("Failed to decode arguments JSON in prompt mode tool call")
+                continue
+            parsed_tools.append(
+                {
+                    "name": tool_name,
+                    "server": server,
+                    "args": arguments,
+                    "id": f"prompt_tool_{len(parsed_tools)}",
+                }
+            )
+            logger.info(f"Parsed tool call from prompt JSON: {tool_name}")
         return parsed_tools
 
     async def execute_tools(
@@ -346,9 +363,13 @@ class ToolExecutor:
                     text_content = content_items[0].get(
                         "text", "Unknown error from tool execution."
                     )
-                elif content_items and content_items[0].get("type") == "text":
-                    text_content = content_items[0].get("text", "")
-                # If no text item is first, text_content remains ""
+                else:
+                    text_content = "\n".join(
+                        item.get("text", "")
+                        for item in content_items
+                        if item.get("type") == "text"
+                    )
+                text_content = _truncate(text_content)
 
                 if not is_error:
                     logger.info(f"Tool '{tool_name}' executed successfully.")
@@ -368,14 +389,14 @@ class ToolExecutor:
                                     )
                                     logger.info(f"    {key}: {log_value}")
 
-            except (ValueError, RuntimeError, ConnectionError) as e:
-                logger.exception(f"Error executing tool '{tool_name}': {e}")
-                text_content = f"Error executing tool '{tool_name}': {e}"
-                content_items = [{"type": "error", "text": text_content}]
-                is_error = True
             except Exception as e:
-                logger.exception(f"Unexpected error executing tool '{tool_name}': {e}")
-                text_content = f"Unexpected error executing tool '{tool_name}': {e}"
+                # The details stay in the log: exception text can contain local
+                # paths or credentials and would reach the model and the client.
+                logger.exception(f"Error executing tool '{tool_name}': {e}")
+                text_content = (
+                    f"Error executing tool '{tool_name}' ({type(e).__name__}). "
+                    "See the server logs for details."
+                )
                 content_items = [{"type": "error", "text": text_content}]
                 is_error = True
 

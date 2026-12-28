@@ -36,7 +36,7 @@ class TTSEngine(TTSInterface):
                         prompt_wav_record=None,
                         api_name="/voice_clone",
                     )
-                    shutil.copyfile(source_file, file_name)
+                    shutil.move(source_file, file_name)
                     return file_name
                 except Exception as e:
                     logger.critical(f"Error: Failed to generate audio. {e}")
@@ -50,7 +50,7 @@ class TTSEngine(TTSInterface):
                         speed=self.speed,
                         api_name="/voice_creation",
                     )
-                    shutil.copyfile(source_file, file_name)
+                    shutil.move(source_file, file_name)
                     return file_name
                 except Exception as e:
                     logger.critical(f"Error: Failed to generate audio. {e}")

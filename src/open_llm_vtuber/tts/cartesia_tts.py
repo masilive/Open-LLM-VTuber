@@ -3,10 +3,9 @@ from __future__ import annotations
 # src/open_llm_vtuber/tts/cartesia_tts.py
 from pathlib import Path
 from typing import Literal
-import os
 
 from loguru import logger
-from open_llm_vtuber.config_manager.tts import CartesiaEmotions, CartesiaLanguages
+from ..config_manager.tts import CartesiaEmotions, CartesiaLanguages
 from .tts_interface import TTSInterface
 
 try:
@@ -88,8 +87,7 @@ class TTSEngine(TTSInterface):
             logger.info("Cartesia TTS Engine initialized successfully")
         except Exception as e:
             logger.critical(f"Failed to initialize Cartesia client: {e}")
-            self.client = None
-            raise e
+            raise
 
     def generate_audio(self, text: str, file_name_no_ext: str | None = None) -> str:
         """
@@ -100,11 +98,11 @@ class TTSEngine(TTSInterface):
             file_name_no_ext (str, optional): Name of the file without extension. Defaults to a generated name.
 
         Returns:
-            str: The path to the generated audio file, or None if generation failed.
+            str: The path to the generated audio file.
+
+        Raises:
+            Exception: Whatever the Cartesia client raises when synthesis fails.
         """
-        if not self.client:
-            logger.error("Cartesia client not initialized. Cannot generate audio.")
-            return "Cartesia client not initialized. Cannot generate audio."
         # Use the configured file extension
         file_name = self.generate_cache_file_name(file_name_no_ext, self.output_format)
         speech_file_path = Path(file_name)
@@ -140,25 +138,7 @@ class TTSEngine(TTSInterface):
             )
         except Exception as e:
             logger.critical(f"Error: Cartesia TTS unable to generate audio: {e}")
-            # Clean up potentially incomplete file
-            if speech_file_path.exists():
-                try:
-                    os.remove(speech_file_path)
-                except OSError as rm_err:
-                    logger.error(
-                        f"Could not remove incomplete file {speech_file_path}: {rm_err}"
-                    )
-            raise e
+            self.discard_partial_file(file_name)
+            raise
 
         return str(speech_file_path)
-
-
-# Code Used to Test Cartesia TTS Engine
-# if __name__ == "__main__":
-#     tts_engine = TTSEngine()
-#     test_text = "Hello world! This is a test using Cartesia."
-#     audio_path = tts_engine.generate_audio(test_text, "cartesia_test")
-#     if audio_path:
-#         print(f"Generated audio saved to: {audio_path}")
-#     else:
-#         print("Failed to generate audio.")

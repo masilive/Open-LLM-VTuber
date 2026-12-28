@@ -106,7 +106,15 @@ Please refer to the [Quick Start](https://open-llm-vtuber.github.io/docs/quick-s
 ## ☝ Update
 > :warning: `v1.0.0` has breaking changes and requires re-deployment. You *may* still update via the method below, but the `conf.yaml` file is incompatible and most of the dependencies needs to be reinstalled with `uv`. For those who came from versions before `v1.0.0`, I recommend deploy this project again with the [latest deployment guide](https://open-llm-vtuber.github.io/docs/quick-start).
 
-Please use `uv run update.py` to update if you installed any versions later than `v1.0.0`.
+Please use `uv run upgrade.py` to update if you installed any versions later than `v1.0.0`.
+
+## 🔒 Network access and security
+The server listens on `localhost` by default. It has no user accounts, so anyone who can reach it can use it, including your LLM, speech engines and tools.
+
+- Web pages from other sites cannot connect. The desktop client keeps working. An HTML page opened straight from disk in a normal browser is refused unless you add `"null"` to the list below, which also admits sandboxed frames on any website.
+- If you open the frontend through your own domain or a reverse proxy, add that origin to `system_config.allowed_origins` in `conf.yaml`, for example `["https://vtuber.example.com"]`. `"*"` turns the check off.
+- The `/proxy-ws` endpoint used by the live-chat scripts is off by default. Set `system_config.enable_proxy: true` before running them.
+- If you set `host: '0.0.0.0'`, only do so on a network you trust, or put the server behind a proxy that requires a login.
 
 ## 😢 Uninstall  
 Most files, including Python dependencies and models, are stored in the project folder.

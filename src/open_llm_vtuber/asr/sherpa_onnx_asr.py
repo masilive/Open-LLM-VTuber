@@ -6,6 +6,12 @@ from .asr_interface import ASRInterface
 from .utils import download_and_extract, check_and_extract_local_file
 import onnxruntime
 
+SENSE_VOICE_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+SENSE_VOICE_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    f"{SENSE_VOICE_NAME}.tar.bz2"
+)
+
 
 class VoiceRecognition(ASRInterface):
     def __init__(
@@ -73,14 +79,10 @@ class VoiceRecognition(ASRInterface):
         # use the gpu provider.
         self.provider = provider
         if self.provider == "cuda":
-            try:
-                if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-                    logger.warning(
-                        "CUDA provider not available for ONNX. Falling back to CPU."
-                    )
-                    self.provider = "cpu"
-            except ImportError:
-                logger.warning("ONNX Runtime not installed. Falling back to CPU.")
+            if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+                logger.warning(
+                    "CUDA provider not available for ONNX. Falling back to CPU."
+                )
                 self.provider = "cpu"
         logger.info(f"Sherpa-Onnx-ASR: Using {self.provider} for inference")
 
@@ -163,32 +165,7 @@ class VoiceRecognition(ASRInterface):
                 provider=self.provider,
             )
         elif self.model_type == "sense_voice":
-            if not self.sense_voice or not os.path.isfile(self.sense_voice):
-                if self.sense_voice.startswith(
-                    "./models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-                ):
-                    logger.warning(
-                        "SenseVoice model not found. Downloading the model..."
-                    )
-
-                    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2"
-                    output_dir = "./models"
-                    # check the local file first before download
-                    local_result = check_and_extract_local_file(url, output_dir)
-
-                    if local_result is None:
-                        logger.info("Local file not found. Downloading...")
-                        download_and_extract(url, output_dir)
-                    else:
-                        logger.info("Local file found. Using existing file.")
-                    # download_and_extract(
-                    #     url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2",
-                    #     output_dir="./models",
-                    # )
-                else:
-                    logger.critical(
-                        "The SenseVoice model is missing. Please provide the path to the model.onnx file."
-                    )
+            self._ensure_sense_voice_model()
             recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=self.sense_voice,
                 tokens=self.tokens,
@@ -211,6 +188,34 @@ class VoiceRecognition(ASRInterface):
             raise ValueError(f"Invalid model type: {self.model_type}")
 
         return recognizer
+
+    def _ensure_sense_voice_model(self) -> None:
+        """Make sure the SenseVoice model exists, downloading the default one.
+
+        Raises:
+            FileNotFoundError: If the model file is missing and cannot be
+                obtained.
+        """
+        if self.sense_voice and os.path.isfile(self.sense_voice):
+            return
+
+        model_path = os.path.normpath(self.sense_voice or "")
+        if model_path.startswith(os.path.normpath(f"models/{SENSE_VOICE_NAME}")):
+            logger.warning("SenseVoice model not found. Downloading the model...")
+            output_dir = "./models"
+            # check the local file first before download
+            if check_and_extract_local_file(SENSE_VOICE_URL, output_dir) is None:
+                logger.info("Local file not found. Downloading...")
+                download_and_extract(SENSE_VOICE_URL, output_dir)
+            else:
+                logger.info("Local file found. Using existing file.")
+
+        if not self.sense_voice or not os.path.isfile(self.sense_voice):
+            raise FileNotFoundError(
+                f"The SenseVoice model is missing: {self.sense_voice!r}. Provide "
+                "the path to the model.onnx file. If its folder exists but is "
+                "incomplete, delete the folder and restart to download it again."
+            )
 
     def transcribe_np(self, audio: np.ndarray) -> str:
         stream = self.recognizer.create_stream()

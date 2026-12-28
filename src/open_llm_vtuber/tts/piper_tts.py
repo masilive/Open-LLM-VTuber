@@ -114,4 +114,5 @@ class TTSEngine(TTSInterface):
 
         except Exception as e:
             logger.critical(f"Error: Piper TTS unable to generate audio: {e}")
+            self.discard_partial_file(file_name)
             return None

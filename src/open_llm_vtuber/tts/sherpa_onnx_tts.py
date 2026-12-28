@@ -27,11 +27,12 @@ class TTSEngine(TTSInterface):
         debug=False,
     ):
         self.vits_model = vits_model
-        self.vits_lexicon = vits_lexicon
-        self.vits_tokens = vits_tokens
-        self.vits_data_dir = vits_data_dir
-        self.vits_dict_dir = vits_dict_dir
-        self.tts_rule_fsts = tts_rule_fsts
+        # Unset optional paths arrive as None, which sherpa-onnx rejects.
+        self.vits_lexicon = vits_lexicon or ""
+        self.vits_tokens = vits_tokens or ""
+        self.vits_data_dir = vits_data_dir or ""
+        self.vits_dict_dir = vits_dict_dir or ""
+        self.tts_rule_fsts = tts_rule_fsts or ""
         self.max_num_sentences = max_num_sentences
         self.sid = sid  # Speaker ID
         self.provider = provider  # Computation provider (e.g., "cpu", "cuda")
@@ -42,8 +43,7 @@ class TTSEngine(TTSInterface):
         self.file_extension = "wav"
         self.new_audio_dir = "cache"
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
         self.tts = self.initialize_tts()
 
@@ -109,4 +109,5 @@ class TTSEngine(TTSInterface):
 
         except Exception as e:
             logger.critical(f"\nError: sherpa-onnx unable to generate audio: {e}")
+            self.discard_partial_file(file_name)
             return None

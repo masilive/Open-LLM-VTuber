@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple, Union
 import asyncio
 import json
 from loguru import logger
@@ -25,6 +25,9 @@ from ..service_context import ServiceContext
 from ..chat_history_manager import store_message
 from .tts_manager import TTSTaskManager
 
+# Turns in a row without a reply before the conversation stops.
+MAX_CONSECUTIVE_FAILURES = 3
+
 
 async def process_group_conversation(
     client_contexts: Dict[str, ServiceContext],
@@ -36,6 +39,8 @@ async def process_group_conversation(
     images: Optional[List[Dict[str, Any]]] = None,
     session_emoji: str = np.random.choice(EMOJI_LIST),
     metadata: Optional[Dict[str, Any]] = None,
+    group_id: Optional[str] = None,
+    get_members: Optional[Callable[[], Collection[str]]] = None,
 ) -> None:
     """Process group conversation
 
@@ -49,25 +54,32 @@ async def process_group_conversation(
         images: Optional list of image data
         session_emoji: Emoji identifier for the conversation
         metadata: Optional metadata for special processing flags
+        group_id: ID of the group in the chat group manager
+        get_members: Returns the current member UIDs; without it, the
+            ``group_members`` collection is read again before every turn
     """
+    group_id = group_id or f"group_{initiator_client_uid}"
+    get_members = get_members or (lambda: group_members)
+
     # Create TTSTaskManager for each member
     tts_managers = {uid: TTSTaskManager() for uid in group_members}
+
+    # Initialize state with group_id
+    state = GroupConversationState(
+        group_id=group_id,
+        session_emoji=session_emoji,
+        group_queue=list(group_members),
+        memory_index={
+            uid: 0 for uid in group_members
+        },  # Initialize memory index for each member
+    )
+    members = list(group_members)
 
     try:
         logger.info(f"Group Conversation Chain {session_emoji} started!")
 
-        # Initialize state with group_id
-        state = GroupConversationState(
-            group_id=f"group_{initiator_client_uid}",  # Use same format as chat_group
-            session_emoji=session_emoji,
-            group_queue=list(group_members),
-            memory_index={
-                uid: 0 for uid in group_members
-            },  # Initialize memory index for each member
-        )
-
         # Initialize group conversation context for each AI
-        init_group_conversation_contexts(client_contexts)
+        init_group_conversation_contexts(client_contexts, members)
 
         # Get human name from initiator context
         initiator_context = client_contexts.get(initiator_client_uid)
@@ -83,56 +95,87 @@ async def process_group_conversation(
             initiator_context=initiator_context,
             initiator_ws_send=client_connections[initiator_client_uid].send_text,
             broadcast_func=broadcast_func,
-            group_members=group_members,
+            group_members=members,
             initiator_client_uid=initiator_client_uid,
         )
+
+        if not (input_text or "").strip() and not images:
+            logger.info("Ignoring empty group input")
+            await broadcast_chain_end(broadcast_func, members)
+            return
 
         # Check if we should skip storing this input to history
         skip_history = metadata and metadata.get("skip_history", False)
 
         if not skip_history:
-            for member_uid in group_members:
-                member_context = client_contexts[member_uid]
-                store_message(
-                    conf_uid=member_context.character_config.conf_uid,
-                    history_uid=member_context.history_uid,
-                    role="human",
-                    content=input_text,
-                    name=human_name,
-                )
+            store_group_message(
+                client_contexts,
+                members,
+                role="human",
+                content=input_text,
+                name=human_name,
+            )
         else:
             logger.debug("Skipping storing proactive speak input to group history")
 
         state.conversation_history = [f"{human_name}: {input_text}"]
 
-        is_first_responder = False
+        is_first_responder = True
+        consecutive_failures = 0
         # Main conversation loop
-        while state.group_queue:
+        while True:
+            # Members leave and disconnect while the conversation runs.
+            current = [
+                uid
+                for uid in list(get_members())
+                if uid in client_contexts and uid in client_connections
+            ]
+            state.group_queue = [uid for uid in state.group_queue if uid in current]
+            if len(current) < 2 or not state.group_queue:
+                logger.info(f"Group {group_id} dissolved; ending its conversation")
+                break
+            members = current
+
+            current_member_uid = state.group_queue.pop(0)
+
+            # Only pass metadata to the first responder
+            current_metadata = None
+            if is_first_responder:
+                current_metadata = metadata
+                is_first_responder = False
+
             try:
-                current_member_uid = state.group_queue.pop(0)
-
-                # Only pass metadata to the first responder
-                current_metadata = None
-                if is_first_responder:
-                    current_metadata = metadata
-                    is_first_responder = False
-
-                await handle_group_member_turn(
+                replied = await handle_group_member_turn(
                     current_member_uid=current_member_uid,
                     state=state,
                     client_contexts=client_contexts,
                     client_connections=client_connections,
                     broadcast_func=broadcast_func,
-                    group_members=group_members,
+                    group_members=members,
                     images=images,
                     tts_manager=tts_managers[current_member_uid],
                     metadata=current_metadata,
                 )
             except Exception as e:
-                logger.error(f"Error in group member turn: {e}")
+                logger.exception(f"Error in group member turn: {e}")
                 await handle_member_error(
-                    broadcast_func, group_members, f"Error in conversation: {str(e)}"
+                    broadcast_func,
+                    members,
+                    "Error in conversation. See the server logs for details.",
                 )
+                replied = False
+
+            consecutive_failures = 0 if replied else consecutive_failures + 1
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                logger.error(f"Stopping group {group_id} after repeated failures")
+                await handle_member_error(
+                    broadcast_func,
+                    members,
+                    "Group conversation stopped: the AI did not reply several times in a row.",
+                )
+                break
+
+        await broadcast_chain_end(broadcast_func, members)
 
     except asyncio.CancelledError:
         logger.info(
@@ -140,10 +183,13 @@ async def process_group_conversation(
         )
         raise
     except Exception as e:
-        logger.error(f"Error in group conversation chain: {e}")
+        logger.exception(f"Error in group conversation chain: {e}")
         await handle_member_error(
-            broadcast_func, group_members, f"Fatal error in conversation: {str(e)}"
+            broadcast_func,
+            members,
+            "Fatal error in conversation. See the server logs for details.",
         )
+        await broadcast_chain_end(broadcast_func, members)
         raise
     finally:
         # Cleanup all TTS managers
@@ -153,25 +199,24 @@ async def process_group_conversation(
         GroupConversationState.remove_state(state.group_id)
 
 
-def init_group_conversation_state(
-    group_members: List[str], session_emoji: str
-) -> GroupConversationState:
-    """Initialize group conversation state"""
-    return GroupConversationState(
-        conversation_history=[],
-        memory_index={uid: 0 for uid in group_members},
-        group_queue=list(group_members),
-        session_emoji=session_emoji,
-    )
-
-
 def init_group_conversation_contexts(
     client_contexts: Dict[str, ServiceContext],
+    group_members: Optional[Collection[str]] = None,
 ) -> None:
-    """Initialize group conversation context for each AI participant"""
-    ai_names = [ctx.character_config.character_name for ctx in client_contexts.values()]
+    """Initialize group conversation context for each AI participant
 
-    for context in client_contexts.values():
+    Args:
+        client_contexts: Contexts of all connected clients
+        group_members: Members of this group; all clients when omitted
+    """
+    contexts = [
+        context
+        for uid, context in client_contexts.items()
+        if group_members is None or uid in group_members
+    ]
+    ai_names = [ctx.character_config.character_name for ctx in contexts]
+
+    for context in contexts:
         agent = context.agent_engine
         if hasattr(agent, "start_group_conversation"):
             agent.start_group_conversation(
@@ -186,6 +231,29 @@ def init_group_conversation_contexts(
                 f"Initialized group conversation context for "
                 f"{context.character_config.character_name}"
             )
+
+
+def store_group_message(
+    client_contexts: Dict[str, ServiceContext],
+    group_members: Collection[str],
+    **message: Any,
+) -> None:
+    """Append a message to the history of every member still connected
+
+    Args:
+        client_contexts: Contexts of all connected clients
+        group_members: Members whose history receives the message
+        **message: Fields passed to ``store_message``
+    """
+    for member_uid in list(group_members):
+        member_context = client_contexts.get(member_uid)
+        if member_context is None:
+            continue
+        store_message(
+            conf_uid=member_context.character_config.conf_uid,
+            history_uid=member_context.history_uid,
+            **message,
+        )
 
 
 async def process_group_input(
@@ -233,8 +301,12 @@ async def handle_group_member_turn(
     images: Optional[List[Dict[str, Any]]],
     tts_manager: TTSTaskManager,
     metadata: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Handle a single group member's conversation turn"""
+) -> bool:
+    """Handle a single group member's conversation turn
+
+    Returns:
+        bool: Whether the member produced a reply
+    """
     # Update current speaker before processing
     state.current_speaker_uid = current_member_uid
 
@@ -258,7 +330,7 @@ async def handle_group_member_turn(
         f"(client {current_member_uid}) receiving context:\n{new_context}"
     )
 
-    full_response = await process_member_response(
+    full_response, failed = await process_member_response(
         context=context,
         batch_input=batch_input,
         current_ws_send=current_ws_send,
@@ -267,46 +339,52 @@ async def handle_group_member_turn(
         group_members=group_members,
     )
 
-    if tts_manager.task_list:
-        await asyncio.gather(*tts_manager.task_list)
-        await current_ws_send(json.dumps({"type": "backend-synth-complete"}))
+    try:
+        if tts_manager.has_output:
+            await finalize_conversation_turn(
+                tts_manager=tts_manager,
+                websocket_send=current_ws_send,
+                client_uid=current_member_uid,
+                broadcast_ctx=BroadcastContext(
+                    broadcast_func=broadcast_func,
+                    group_members=group_members,
+                    current_client_uid=current_member_uid,
+                ),
+            )
+    finally:
+        # Numbering restarts with every turn of this member.
+        tts_manager.clear()
 
-        broadcast_ctx = BroadcastContext(
-            broadcast_func=broadcast_func,
-            group_members=group_members,
-            current_client_uid=current_member_uid,
-        )
-
-        await finalize_conversation_turn(
-            tts_manager=tts_manager,
-            websocket_send=current_ws_send,
-            client_uid=current_member_uid,
-            broadcast_ctx=broadcast_ctx,
-        )
-
-    if full_response:
+    if full_response and not failed:
         ai_message = f"{context.character_config.character_name}: {full_response}"
         state.conversation_history.append(ai_message)
         logger.info(f"Appended complete response: {ai_message}")
 
-        for member_uid in group_members:
-            member_context = client_contexts[member_uid]
-            store_message(
-                conf_uid=member_context.character_config.conf_uid,
-                history_uid=member_context.history_uid,
-                role="ai",
-                content=full_response,
-                name=context.character_config.character_name,
-                avatar=context.character_config.avatar,
-            )
-        else:
-            logger.debug("Skipping storing AI response to history (proactive speak)")
+        store_group_message(
+            client_contexts,
+            group_members,
+            role="ai",
+            content=full_response,
+            name=context.character_config.character_name,
+            avatar=context.character_config.avatar,
+        )
 
     state.memory_index[current_member_uid] = len(state.conversation_history)
     state.group_queue.append(current_member_uid)
 
     # Clear speaker after turn completes
     state.current_speaker_uid = None
+    return bool(full_response) and not failed
+
+
+async def broadcast_chain_end(
+    broadcast_func: BroadcastFunc, group_members: List[str]
+) -> None:
+    """Tell the group that no further turn follows"""
+    await broadcast_func(
+        group_members,
+        {"type": "control", "text": "conversation-chain-end"},
+    )
 
 
 async def broadcast_thinking_state(
@@ -345,9 +423,14 @@ async def process_member_response(
     tts_manager: TTSTaskManager,
     broadcast_func: Optional[BroadcastFunc] = None,
     group_members: Optional[List[str]] = None,
-) -> str:
-    """Process group member's response, handling text/audio and tool status events."""
+) -> Tuple[str, bool]:
+    """Process group member's response, handling text/audio and tool status events.
+
+    Returns:
+        Tuple[str, bool]: The reply text and whether generating it failed
+    """
     full_response = ""
+    failed = False
 
     try:
         # agent.chat now yields Union[SentenceOutput, Dict[str, Any]]
@@ -385,10 +468,15 @@ async def process_member_response(
 
     except Exception as e:
         logger.exception(f"Error processing group member response stream: {e}")
+        failed = True
         await current_ws_send(
             json.dumps(
-                {"type": "error", "message": f"Error processing response: {str(e)}"}
+                {
+                    "type": "error",
+                    "message": "Error processing response. See the server logs for details.",
+                }
             )
         )
 
-    return full_response
+    failed = failed or getattr(context.agent_engine, "last_response_failed", False)
+    return full_response, failed

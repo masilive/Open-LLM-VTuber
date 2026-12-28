@@ -4,9 +4,14 @@ const recorder = new AudioRecorder();
 // Audio context and buffers
 let audioContext = null;
 let audioBuffers = [];
-let pendingAudioPaths = new Set();
 let currentAudioPath = null;
 let ws = null;
+let reconnectTimer = null;
+let leavingPage = false;
+// TTS messages are handled one at a time, in the order they arrive.
+let messageQueue = Promise.resolve();
+let connectionId = 0;
+let generationFailed = false;
 
 // DOM Elements
 const startRecordingBtn = document.getElementById('startRecording');
@@ -21,24 +26,44 @@ const downloadAudioBtn = document.getElementById('downloadAudio');
 const audioFileInput = document.getElementById('audioFileInput');
 const uploadAudioBtn = document.getElementById('uploadAudio');
 
+function setStatus(element, message, type = '') {
+    element.textContent = message;
+    element.className = type ? `status ${type}` : 'status';
+}
+
+async function transcribe(formData) {
+    const response = await fetch(`${API_BASE_URL}/asr`, {
+        method: 'POST',
+        body: formData
+    });
+    const data = await response.json().catch(() => null);
+
+    if (!response.ok) {
+        throw new Error(data?.error || `ASR request failed (HTTP ${response.status})`);
+    }
+    if (typeof data?.text !== 'string') {
+        throw new Error('Invalid response from the ASR service');
+    }
+    return data.text;
+}
+
 // File upload handler with format conversion
 uploadAudioBtn.addEventListener('click', async () => {
     const file = audioFileInput.files[0];
     if (!file) {
-        asrStatus.textContent = 'Please select an audio file';
-        asrStatus.className = 'status error';
+        setStatus(asrStatus, 'Please select an audio file', 'error');
         return;
     }
 
+    let decodeContext = null;
     try {
-        asrStatus.textContent = 'Processing audio file...';
-        asrStatus.className = 'status';
+        setStatus(asrStatus, 'Processing audio file...');
 
         // Convert audio to WAV format
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        decodeContext = new (window.AudioContext || window.webkitAudioContext)();
         const arrayBuffer = await file.arrayBuffer();
-        const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-        
+        const audioBuffer = await decodeContext.decodeAudioData(arrayBuffer);
+
         // Create WAV file
         const wavBuffer = await audioBufferToWav(audioBuffer);
         const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
@@ -46,215 +71,208 @@ uploadAudioBtn.addEventListener('click', async () => {
         const formData = new FormData();
         formData.append('file', wavBlob, 'recording.wav');
 
-        const response = await fetch(`${API_BASE_URL}/asr`, {
-            method: 'POST',
-            body: formData
-        });
-
-        if (!response.ok) throw new Error('ASR request failed');
-
-        const data = await response.json();
-        transcriptionArea.value = data.text;
-        asrStatus.textContent = 'Transcription complete!';
-        asrStatus.className = 'status success';
-        
-        // Clean up
-        audioContext.close();
+        transcriptionArea.value = await transcribe(formData);
+        setStatus(asrStatus, 'Transcription complete!', 'success');
     } catch (error) {
-        asrStatus.textContent = 'Error: ' + error.message;
-        asrStatus.className = 'status error';
+        setStatus(asrStatus, 'Error: ' + error.message, 'error');
+    } finally {
+        // Browsers only allow a handful of open audio contexts.
+        if (decodeContext) {
+            decodeContext.close();
+        }
     }
 });
 
 // Recording handlers
 startRecordingBtn.addEventListener('click', async () => {
+    startRecordingBtn.disabled = true;
     try {
-        asrStatus.textContent = 'Starting recording...';
-        asrStatus.className = 'status';
+        setStatus(asrStatus, 'Starting recording...');
         await recorder.start();
-        startRecordingBtn.disabled = true;
         stopRecordingBtn.disabled = false;
-        asrStatus.textContent = 'Recording...';
+        setStatus(asrStatus, 'Recording...');
     } catch (error) {
-        asrStatus.textContent = 'Error starting recording: ' + error.message;
-        asrStatus.className = 'status error';
+        startRecordingBtn.disabled = false;
+        setStatus(asrStatus, 'Error starting recording: ' + error.message, 'error');
     }
 });
 
 stopRecordingBtn.addEventListener('click', async () => {
+    stopRecordingBtn.disabled = true;
     try {
         const audioBlob = await recorder.stop();
         startRecordingBtn.disabled = false;
-        stopRecordingBtn.disabled = true;
-        asrStatus.textContent = 'Processing audio...';
+        setStatus(asrStatus, 'Processing audio...');
 
         // Send to ASR endpoint
         const formData = new FormData();
         formData.append('file', audioBlob);
 
-        const response = await fetch(`${API_BASE_URL}/asr`, {
-            method: 'POST',
-            body: formData
-        });
-
-        if (!response.ok) throw new Error('ASR request failed');
-
-        const data = await response.json();
-        transcriptionArea.value = data.text;
-        asrStatus.textContent = 'Transcription complete!';
-        asrStatus.className = 'status success';
+        transcriptionArea.value = await transcribe(formData);
+        setStatus(asrStatus, 'Transcription complete!', 'success');
     } catch (error) {
-        asrStatus.textContent = 'Error: ' + error.message;
-        asrStatus.className = 'status error';
         startRecordingBtn.disabled = false;
-        stopRecordingBtn.disabled = true;
+        setStatus(asrStatus, 'Error: ' + error.message, 'error');
     }
 });
 
 // TTS handlers
+function resetGeneration() {
+    audioBuffers = [];
+    generationFailed = false;
+}
+
+async function loadAudioPart(response) {
+    if (generationFailed) return;
+    setStatus(ttsStatus, 'Generating audio...');
+
+    try {
+        // The server may send a path with either separator.
+        const fileName = response.audioPath.split(/[\\/]/).pop();
+
+        // Use retry mechanism for fetching audio
+        const audioResponse = await fetchWithRetry(
+            `${API_BASE_URL}/cache/${encodeURIComponent(fileName)}`
+        );
+        const arrayBuffer = await audioResponse.arrayBuffer();
+
+        if (arrayBuffer.byteLength === 0) {
+            throw new Error('Empty audio data received');
+        }
+
+        // Decoding works on a suspended context, so there is no need to resume it.
+        audioBuffers.push(await audioContext.decodeAudioData(arrayBuffer));
+    } catch (error) {
+        console.error('Error loading audio:', error);
+        setStatus(ttsStatus, 'Error loading audio: ' + error.message, 'error');
+        generationFailed = true;
+    }
+}
+
+async function finishGeneration() {
+    // A failed part leaves its error on screen instead of playing partial audio.
+    if (generationFailed) return;
+
+    if (audioBuffers.length === 0) {
+        setStatus(ttsStatus, 'Error: no audio was generated', 'error');
+        return;
+    }
+
+    try {
+        // Combine all audio buffers
+        const targetSampleRate = 16000;
+        const totalLength = audioBuffers.reduce((acc, buffer) => {
+            // Calculate resampled length if needed
+            const ratio = targetSampleRate / buffer.sampleRate;
+            return acc + Math.ceil(buffer.length * ratio);
+        }, 0);
+
+        const combinedBuffer = audioContext.createBuffer(
+            1,  // mono
+            totalLength,
+            targetSampleRate
+        );
+
+        let offset = 0;
+        for (const buffer of audioBuffers) {
+            // Resample if needed
+            let channelData = buffer.getChannelData(0);
+            if (buffer.sampleRate !== targetSampleRate) {
+                channelData = await resampleAudio(channelData, buffer.sampleRate, targetSampleRate);
+            }
+            combinedBuffer.copyToChannel(channelData, 0, offset);
+            offset += channelData.length;
+        }
+
+        // Convert to WAV for download
+        const wavBlob = new Blob([await audioBufferToWav(combinedBuffer)], { type: 'audio/wav' });
+        const audioUrl = URL.createObjectURL(wavBlob);
+        const previousUrl = currentAudioPath;
+
+        // Update audio player
+        audioPlayer.src = audioUrl;
+        audioPlayer.load();
+        downloadAudioBtn.disabled = false;
+
+        // Store for download
+        currentAudioPath = audioUrl;
+        if (previousUrl) {
+            URL.revokeObjectURL(previousUrl);
+        }
+
+        setStatus(ttsStatus, 'Audio generated successfully!', 'success');
+    } catch (error) {
+        console.error('Error combining audio:', error);
+        setStatus(ttsStatus, 'Error combining audio: ' + error.message, 'error');
+    }
+}
+
+async function handleTtsMessage(data) {
+    const response = JSON.parse(data);
+
+    if (response.status === 'partial') {
+        await loadAudioPart(response);
+    } else if (response.status === 'complete') {
+        await finishGeneration();
+        resetGeneration();
+    } else if (response.status === 'error') {
+        setStatus(ttsStatus, 'Error: ' + response.message, 'error');
+        resetGeneration();
+    }
+}
+
 function connectWebSocket() {
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+        return;
+    }
+    clearTimeout(reconnectTimer);
+
     const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${wsProtocol}://${window.location.host}/tts-ws`);
-    
-    ws.onopen = () => {
+    const socket = new WebSocket(`${wsProtocol}://${window.location.host}/tts-ws`);
+    ws = socket;
+
+    socket.onopen = () => {
         console.log('WebSocket connected');
         generateSpeechBtn.disabled = false;
-        ttsStatus.textContent = 'Connected to TTS service';
-        ttsStatus.className = 'status success';
-        
+        setStatus(ttsStatus, 'Connected to TTS service', 'success');
+
         // Initialize AudioContext if needed
         if (!audioContext) {
             audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        } else if (audioContext.state === 'suspended') {
-            audioContext.resume();
         }
     };
 
-    ws.onmessage = async (event) => {
-        const response = JSON.parse(event.data);
-        
-        if (response.status === 'partial') {
-            ttsStatus.textContent = 'Generating audio...';
-            ttsStatus.className = 'status';
-            
-            try {
-                const audioPath = response.audioPath.split('/').pop();
-                pendingAudioPaths.add(audioPath);
-                
-                if (audioContext.state === 'suspended') {
-                    await audioContext.resume();
+    socket.onmessage = (event) => {
+        const receivedOn = connectionId;
+        messageQueue = messageQueue
+            .then(() => {
+                // Ignore what is left over from a connection that has closed.
+                if (receivedOn === connectionId) {
+                    return handleTtsMessage(event.data);
                 }
-                
-                // Use retry mechanism for fetching audio
-                const audioResponse = await fetchWithRetry(`${API_BASE_URL}/cache/${audioPath}`);
-                const arrayBuffer = await audioResponse.arrayBuffer();
-                
-                if (arrayBuffer.byteLength === 0) {
-                    throw new Error('Empty audio data received');
-                }
-                
-                const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-                audioBuffers.push(audioBuffer);
-                pendingAudioPaths.delete(audioPath);
-            } catch (error) {
-                console.error('Error loading audio:', error);
-                ttsStatus.textContent = 'Error loading audio: ' + error.message;
-                ttsStatus.className = 'status error';
-                pendingAudioPaths.clear();
-            }
-        } else if (response.status === 'complete') {
-            // Wait for any pending audio loads to complete
-            if (pendingAudioPaths.size > 0) {
-                ttsStatus.textContent = 'Finalizing audio...';
-                await new Promise(resolve => setTimeout(resolve, 500));
-            }
-
-            try {
-                // Combine all audio buffers
-                const targetSampleRate = 16000;
-                const totalLength = audioBuffers.reduce((acc, buffer) => {
-                    // Calculate resampled length if needed
-                    const ratio = targetSampleRate / buffer.sampleRate;
-                    return acc + Math.ceil(buffer.length * ratio);
-                }, 0);
-                
-                const combinedBuffer = audioContext.createBuffer(
-                    1,  // mono
-                    totalLength,
-                    targetSampleRate
-                );
-                
-                let offset = 0;
-                for (const buffer of audioBuffers) {
-                    // Resample if needed
-                    let channelData = buffer.getChannelData(0);
-                    if (buffer.sampleRate !== targetSampleRate) {
-                        channelData = await resampleAudio(channelData, buffer.sampleRate, targetSampleRate);
-                    }
-                    combinedBuffer.copyToChannel(channelData, 0, offset);
-                    offset += channelData.length;
-                }
-                
-                // Convert to WAV for download
-                const wavBlob = new Blob([await audioBufferToWav(combinedBuffer)], { type: 'audio/wav' });
-                const audioUrl = URL.createObjectURL(wavBlob);
-                
-                // Update audio player
-                audioPlayer.src = audioUrl;
-                audioPlayer.load();
-                downloadAudioBtn.disabled = false;
-                
-                // Store for download
-                currentAudioPath = audioUrl;
-                
-                ttsStatus.textContent = 'Audio generated successfully!';
-                ttsStatus.className = 'status success';
-            } catch (error) {
-                console.error('Error combining audio:', error);
-                ttsStatus.textContent = 'Error combining audio: ' + error.message;
-                ttsStatus.className = 'status error';
-            } finally {
-                // Clear buffers
-                audioBuffers = [];
-                pendingAudioPaths.clear();
-            }
-        } else if (response.status === 'error') {
-            ttsStatus.textContent = 'Error: ' + response.message;
-            ttsStatus.className = 'status error';
-            audioBuffers = [];
-            pendingAudioPaths.clear();
-        }
+            })
+            .catch((error) => {
+                console.error('Error handling TTS message:', error);
+                setStatus(ttsStatus, 'Error: ' + error.message, 'error');
+            });
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
         console.log('WebSocket disconnected');
+        connectionId += 1;
+        resetGeneration();
+        if (leavingPage) return;
+
+        // Audio that was already generated stays playable and downloadable.
         generateSpeechBtn.disabled = true;
-        ttsStatus.textContent = 'Disconnected. Trying to reconnect...';
-        ttsStatus.className = 'status error';
-        
-        // Clean up any pending audio resources
-        audioBuffers = [];
-        pendingAudioPaths.clear();
-        if (currentAudioPath) {
-            URL.revokeObjectURL(currentAudioPath);
-            currentAudioPath = null;
-        }
-        
-        setTimeout(connectWebSocket, 5000);
+        setStatus(ttsStatus, 'Disconnected. Trying to reconnect...', 'error');
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connectWebSocket, 5000);
     };
 
-    ws.onerror = (error) => {
+    socket.onerror = (error) => {
         console.error('WebSocket error:', error);
-        ttsStatus.textContent = 'Connection error. Retrying...';
-        ttsStatus.className = 'status error';
-        
-        // Clean up audio resources on error
-        audioBuffers = [];
-        pendingAudioPaths.clear();
-        if (currentAudioPath) {
-            URL.revokeObjectURL(currentAudioPath);
-            currentAudioPath = null;
-        }
+        setStatus(ttsStatus, 'Connection error. Retrying...', 'error');
     };
 }
 
@@ -335,18 +353,15 @@ function floatTo16BitPCM(view, offset, input) {
 generateSpeechBtn.addEventListener('click', () => {
     const text = ttsInput.value.trim();
     if (!text) {
-        ttsStatus.textContent = 'Please enter some text';
-        ttsStatus.className = 'status error';
+        setStatus(ttsStatus, 'Please enter some text', 'error');
         return;
     }
 
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ text }));
-        ttsStatus.textContent = 'Generating audio...';
-        ttsStatus.className = 'status';
+        setStatus(ttsStatus, 'Generating audio...');
     } else {
-        ttsStatus.textContent = 'Connection lost. Reconnecting...';
-        ttsStatus.className = 'status error';
+        setStatus(ttsStatus, 'Connection lost. Reconnecting...', 'error');
         connectWebSocket();
     }
 });
@@ -363,20 +378,30 @@ downloadAudioBtn.addEventListener('click', () => {
 });
 
 // Clean up resources when leaving the page
-window.addEventListener('beforeunload', () => {
-    if (audioContext) {
-        audioContext.close();
-    }
+window.addEventListener('pagehide', (event) => {
+    leavingPage = true;
+    clearTimeout(reconnectTimer);
     if (ws) {
         ws.close();
+    }
+    // A page kept in the back/forward cache may be shown again.
+    if (event.persisted) return;
+
+    if (audioContext) {
+        audioContext.close();
     }
     // Clean up any blob URLs
     if (currentAudioPath) {
         URL.revokeObjectURL(currentAudioPath);
     }
-    // Clear any pending audio buffers
-    audioBuffers = [];
-    pendingAudioPaths.clear();
+});
+
+window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+        leavingPage = false;
+        ws = null;
+        connectWebSocket();
+    }
 });
 
 // Initialize WebSocket connection

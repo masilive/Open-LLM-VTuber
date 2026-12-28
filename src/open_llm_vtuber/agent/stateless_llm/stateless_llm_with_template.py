@@ -4,13 +4,17 @@ compatible endpoints for language generation where the language model is not
 trained using a ChatML format.
 """
 
-import requests
 import json
-from jinja2 import Template
-from loguru import logger
 from typing import AsyncIterator, List, Dict, Any
 
-from .stateless_llm_interface import StatelessLLMInterface
+import httpx
+from jinja2 import Template
+from loguru import logger
+
+from .stateless_llm_interface import LLMErrorMessage, StatelessLLMInterface
+
+# A local model may take a while before the first token.
+_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 
 
 TEMPLATES = {
@@ -103,12 +107,21 @@ class AsyncLLMWithTemplate(StatelessLLMInterface):
         - organization_id (str, optional): The organization ID for the OpenAI API. Defaults to "z".
         - project_id (str, optional): The project ID for the OpenAI API. Defaults to "z".
         - llm_api_key (str, optional): The API key for the OpenAI API. Defaults to "z".
-        - template (str, optional): The Jinja template to use. Defaults to "LLAMA3".
+        - template (str, optional): The Jinja template to use. Defaults to "CHATML".
         - temperature (float, optional): What sampling temperature to use, between 0 and 2. Defaults to 1.0.
+
+        Raises:
+        - ValueError: If the template name is unknown.
         """
+        template = template or "CHATML"
+        if template not in TEMPLATES:
+            raise ValueError(
+                f"Unknown prompt template '{template}'. Expected one of: "
+                f"{', '.join(TEMPLATES)}."
+            )
         self.completion_url = base_url
         self.model = model
-        self.temperature = temperature
+        self.temperature = 1.0 if temperature is None else temperature
         self.template = Template(TEMPLATES[template]["template"])
         self.eot_token = TEMPLATES[template]["eot_token"]
         self.prompt_headers = {
@@ -117,6 +130,13 @@ class AsyncLLMWithTemplate(StatelessLLMInterface):
         logger.info(
             f"Initialized AsyncLLM with the parameters: {self.completion_url} ({template})"
         )
+
+    @staticmethod
+    def _as_text(content: Any) -> str:
+        """Flatten list-style message content into the plain text a prompt needs."""
+        if not isinstance(content, list):
+            return content or ""
+        return "\n".join(item["text"] for item in content if item.get("type") == "text")
 
     async def chat_completion(
         self, messages: List[Dict[str, Any]], system: str = None
@@ -130,15 +150,9 @@ class AsyncLLMWithTemplate(StatelessLLMInterface):
 
         Yields:
         - str: The content of each chunk from the API response.
-
-        Raises:
-        - APIConnectionError: When the server cannot be reached
-        - RateLimitError: When a 429 status code is received
-        - APIError: For other API-related errors
         """
-        logger.debug(f"Messages: {messages}")
+        logger.debug(f"Generating completion for {len(messages)} messages")
         bos_token = "<|begin_of_text|>"
-        stream = None
         try:
             # If system prompt is provided, add it to the messages
             messages_with_system: List[Dict[str, Any]] = messages
@@ -148,7 +162,10 @@ class AsyncLLMWithTemplate(StatelessLLMInterface):
                     *messages,
                 ]
             prompt = self.template.render(
-                messages=messages_with_system,
+                messages=[
+                    {**message, "content": self._as_text(message.get("content"))}
+                    for message in messages_with_system
+                ],
                 bos_token=bos_token,
                 add_generation_prompt=True,
             )
@@ -157,37 +174,32 @@ class AsyncLLMWithTemplate(StatelessLLMInterface):
                 "temperature": self.temperature,
                 "prompt": prompt,
             }
-            with requests.post(
-                self.completion_url, headers=self.prompt_headers, json=data, stream=True
-            ) as response:
-                for line in response.iter_lines():
-                    if line:
-                        line = self._clean_raw_bytes(line)
-                        next_token = self._process_line(line)
-                        if next_token:
-                            if next_token == self.eot_token:
-                                break
-                            yield next_token
+            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+                async with client.stream(
+                    "POST",
+                    self.completion_url,
+                    headers=self.prompt_headers,
+                    json=data,
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        line = line.removeprefix("data: ").strip()
+                        if line == "[DONE]":
+                            break
+                        if line:
+                            next_token = self._process_line(json.loads(line))
+                            if next_token:
+                                if next_token == self.eot_token:
+                                    break
+                                yield next_token
         except Exception as e:
             logger.error(f"LLM API WITH TEMPLATE: Error occurred: {e}")
-            logger.info(f"Base URL: {self.base_url}")
+            logger.info(f"Base URL: {self.completion_url}")
             logger.info(f"Model: {self.model}")
-            logger.info(f"Messages: {messages}")
             logger.info(f"temperature: {self.temperature}")
-            yield "Error calling the chat endpoint: Error occurred while generating response. See the logs for details."
-        finally:
-            # make sure the stream is properly closed
-            # so when interrupted, no more tokens will being generated.
-            if stream:
-                logger.debug("Chat completion finished.")
-                await stream.close()
-                logger.debug("Stream closed.")
-
-    def _clean_raw_bytes(self, line):
-        line = line.decode("utf-8")
-        line = line.removeprefix("data: ")
-        line = json.loads(line)
-        return line
+            yield LLMErrorMessage(
+                "Error calling the chat endpoint: Error occurred while generating response. See the logs for details."
+            )
 
     def _process_line(self, line):
         if not (("stop" in line) and (line["stop"])):

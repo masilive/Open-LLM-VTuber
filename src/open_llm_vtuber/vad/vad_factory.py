@@ -19,3 +19,4 @@ class VADFactory:
                 kwargs.get("required_misses"),
                 kwargs.get("smoothing_window"),
             )
+        raise ValueError(f"Unknown VAD engine: {engine_type}")

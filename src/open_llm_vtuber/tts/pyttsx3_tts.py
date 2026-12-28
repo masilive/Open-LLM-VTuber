@@ -22,8 +22,7 @@ class TTSEngine(TTSInterface):
         self.new_audio_dir = "cache"
         self.lock = threading.Lock()
 
-        if not os.path.exists(self.new_audio_dir):
-            os.makedirs(self.new_audio_dir)
+        os.makedirs(self.new_audio_dir, exist_ok=True)
 
     #! This method (pyttsx3) is not thread safe. It will blow if it's called from multiple threads at the same time.
     def generate_audio(self, text, file_name_no_ext=None):
@@ -35,31 +34,3 @@ class TTSEngine(TTSInterface):
             self.engine.runAndWait()
         logger.info(f"Finished Generating {file_name}")
         return file_name
-
-
-if __name__ == "__main__":
-    TTSEngine = TTSEngine()
-    TTSEngine.generate_audio(
-        "Hello, this is a test. But this is not a test. You are screwed bro. You only live once. YOLO."
-    )
-
-    def worker(engine, text, index):
-        file_name = f"audio_{index}"
-        engine.generate_audio(text, file_name)
-
-    texts = [
-        "Hello, this is a test.",
-        "This is another test.",
-        "Yet another test sentence.",
-        "Testing multithreading.",
-        "Final test sentence.",
-    ]
-
-    threads = []
-    for i, text in enumerate(texts):
-        t = threading.Thread(target=worker, args=(TTSEngine, text, i))
-        threads.append(t)
-        t.start()
-
-    for t in threads:
-        t.join()

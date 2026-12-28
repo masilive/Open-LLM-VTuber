@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 import httpx
 from loguru import logger
 
-from .translate_interface import TranslateInterface
+from .translate_interface import TranslateInterface, TranslationError
+
+REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 def sign(key, msg):
@@ -36,6 +38,7 @@ class TencentTranslate(TranslateInterface):
         self.algorithm = "TC3-HMAC-SHA256"
         self.source_lang = source_lang
         self.target_lang = target_lang
+        self._client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
 
     def create_signature(self, date, service):
         """Create signature"""
@@ -94,7 +97,17 @@ class TencentTranslate(TranslateInterface):
         return headers
 
     def translate(self, text: str) -> str:
-        """Translate text"""
+        """Translate text with Tencent Cloud Machine Translation.
+
+        Args:
+            text: Text to translate.
+
+        Returns:
+            The translated text.
+
+        Raises:
+            TranslationError: If the request fails or the API reports an error.
+        """
         timestamp = int(time.time())
         date = datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
 
@@ -110,12 +123,15 @@ class TencentTranslate(TranslateInterface):
         headers = self._prepare_headers(payload, timestamp, date)
 
         try:
-            response = httpx.post(
-                url="https://" + self.host, headers=headers, data=payload
+            response = self._client.post(
+                "https://" + self.host, headers=headers, content=payload
             )
-            res = response.json()
-            logger.info(f"Request successful: {res}")
-            return res.get("Response", {}).get("TargetText", "Translation failed")
-        except Exception as e:
-            logger.critical(f"API call error: {e}")
-            raise e
+            response.raise_for_status()
+            result = response.json()["Response"]
+            if "Error" in result:
+                code = result["Error"].get("Code", "unknown error")
+                raise TranslationError(f"Tencent translation failed: {code}")
+            return result["TargetText"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.error(f"Tencent translation failed: {type(exc).__name__}: {exc}")
+            raise TranslationError(f"Tencent translation failed: {exc}") from exc

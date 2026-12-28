@@ -27,9 +27,9 @@ initialize:
     run: |
       if ! command -v uv >/dev/null 2>&1; then
         if command -v curl >/dev/null 2>&1; then
-          curl -LsSf https://astral.sh/uv/install.sh | sh
+          curl -LsSf https://astral.sh/uv/0.13.10/install.sh | sh
         else
-          wget -qO- https://astral.sh/uv/install.sh | sh
+          wget -qO- https://astral.sh/uv/0.13.10/install.sh | sh
         fi
       fi
       echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$ENVRC"
@@ -44,6 +44,7 @@ maintenance:
     run: |
       export PATH="$HOME/.local/bin:$PATH"
       uv sync --frozen
+      uv run playwright install chromium
 
   - name: Create default runtime configuration
     run: |
@@ -56,6 +57,7 @@ maintenance:
       export PATH="$HOME/.local/bin:$PATH"
       uv run python -m compileall -q src run_server.py upgrade.py
       uv run ruff check .
+      uv run ruff format --check .
 
 knowledge:
   - name: setup
@@ -81,12 +83,14 @@ knowledge:
 
   - name: test
     contents: |
-      This repository currently has no automated test suite. Do not claim that tests passed.
-      Use targeted verification:
-        uv run python -m compileall -q src run_server.py upgrade.py
-        uv run python -c "from src.open_llm_vtuber.config_manager import read_yaml, validate_config; validate_config(read_yaml('conf.yaml')); print('conf.yaml valid')"
+      Tests live in tests/ (end-to-end browser tests in tests/e2e/). Run them with:
+        uv run playwright install chromium  # once
+        uv run pytest
 
-      Add risk-appropriate smoke checks for the changed area and report manual verification gaps.
+      With coverage:
+        uv run pytest --cov=src --cov=upgrade_codes --cov=upgrade --cov-branch --cov-report=term-missing
+
+      CI (.github/workflows/ci.yml) runs lint, format check and tests on Linux and Windows.
 
   - name: startup
     contents: |

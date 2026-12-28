@@ -1,4 +1,5 @@
 import json
+import re
 import chardet
 from loguru import logger
 
@@ -182,13 +183,10 @@ class Live2dModel:
             str: The cleaned string with the emotion keywords removed.
         """
 
-        lower_str = target_str.lower()
-
         for key in self.emo_map.keys():
-            lower_key = f"[{key}]".lower()
-            while lower_key in lower_str:
-                start_index = lower_str.find(lower_key)
-                end_index = start_index + len(lower_key)
-                target_str = target_str[:start_index] + target_str[end_index:]
-                lower_str = lower_str[:start_index] + lower_str[end_index:]
+            # Match on the original text: lowercasing can change its length.
+            tag = re.compile(re.escape(f"[{key}]"), re.IGNORECASE)
+            removed = 1
+            while removed:
+                target_str, removed = tag.subn("", target_str)
         return target_str

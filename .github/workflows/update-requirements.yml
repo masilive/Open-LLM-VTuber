@@ -4,6 +4,10 @@ on:
   push:
     paths:
       - pyproject.toml
+      - uv.lock
+
+permissions:
+  contents: read
 
 jobs:
   regenerate:
@@ -12,17 +16,18 @@ jobs:
       contents: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv
-        uses: astral-sh/setup-uv@v3
-      - name: Compile default requirements
-        run: uv pip compile pyproject.toml -o requirements.txt --no-deps --universal
-      - name: Compile bilibili requirements
-        run: uv pip compile pyproject.toml --extra bilibili -o requirements-bilibili.txt --no-deps --universal --no-annotate --no-header
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+      # Export the locked versions, so requirements match what is tested.
+      - name: Export default requirements
+        run: uv export --frozen --no-hashes --no-dev -o requirements.txt
+      - name: Export bilibili requirements
+        run: uv export --frozen --no-hashes --no-dev --extra bilibili -o requirements-bilibili.txt
       - name: Commit updated requirements
-        uses: stefanzweifel/git-auto-commit-action@v5
+        uses: stefanzweifel/git-auto-commit-action@ba8f12b1ba51822476f48735ae8e6308bd9f8be6 # v7.3.1
         with:
           commit_message: "chore: update requirements files (bot)"
           file_pattern: |

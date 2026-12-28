@@ -82,7 +82,10 @@ def tts_filter(
 
 def remove_special_characters(text: str) -> str:
     """
-    Filter text to remove all non-letter, non-number, and non-punctuation characters.
+    Filter text to remove characters that cannot be spoken, such as emoji.
+
+    Letters, numbers, punctuation, combining marks (vowel signs in Hindi, Thai,
+    Arabic and other scripts) and math and currency symbols are kept.
 
     Args:
         text (str): The text to filter.
@@ -98,6 +101,9 @@ def remove_special_characters(text: str) -> str:
             category.startswith("L")
             or category.startswith("N")
             or category.startswith("P")
+            # Combining marks, except the emoji presentation selectors.
+            or (category.startswith("M") and not "\ufe00" <= char <= "\ufe0f")
+            or category in ("Sm", "Sc")
             or char.isspace()
         )
 
@@ -122,19 +128,25 @@ def _filter_nested(text: str, left: str, right: str) -> str:
     if not text:
         return text
 
-    result = []
-    depth = 0
-    for char in text:
+    # Only matched pairs are removed: a lone ":(" or "x < 5" stays readable.
+    open_positions = []
+    pairs = []
+    for index, char in enumerate(text):
         if char == left:
-            depth += 1
-        elif char == right:
-            if depth > 0:
-                depth -= 1
-        else:
-            if depth == 0:
-                result.append(char)
-    filtered_text = "".join(result)
-    filtered_text = re.sub(r"\s+", " ", filtered_text).strip()
+            open_positions.append(index)
+        elif char == right and open_positions:
+            pairs.append((open_positions.pop(), index))
+
+    result = []
+    position = 0
+    for start, end in sorted(pairs):
+        if start < position:
+            continue  # nested inside a pair that is already removed
+        result.append(text[position:start])
+        position = end + 1
+    result.append(text[position:])
+
+    filtered_text = re.sub(r"\s+", " ", "".join(result)).strip()
     return filtered_text
 
 
@@ -188,7 +200,8 @@ def filter_asterisks(text: str) -> str:
         The string with asterisk-enclosed text removed.
     """
     # Handle asterisks of any length (*, **, ***, etc.)
-    filtered_text = re.sub(r"\*{1,}((?!\*).)*?\*{1,}", "", text)
+    # An asterisk next to a digit ("2*3") is arithmetic, not a delimiter.
+    filtered_text = re.sub(r"(?<![\d*])\*+[^*\n]*?\*+(?![\d*])", "", text)
 
     # Clean up any extra spaces
     filtered_text = re.sub(r"\s+", " ", filtered_text).strip()

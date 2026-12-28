@@ -3,16 +3,24 @@
 import asyncio
 import base64
 import json
+import re
+import time
+from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 from loguru import logger
 
-from .proxy_platform import ProxyLivePlatform
+from .proxy_platform import DEFAULT_PROXY_URL, ProxyLivePlatform
 
 KICK_API_BASE_URL = "https://api.kick.com"
 KICK_TOKEN_URL = "https://id.kick.com/oauth/token"
+# Older (or further in the future) webhooks are treated as replays.
+MAX_WEBHOOK_AGE_SECONDS = 600
+PUBLIC_KEY_REFRESH_INTERVAL_SECONDS = 60
+MAX_REMEMBERED_MESSAGES = 2000
 
 
 def extract_kick_chat_message(payload: dict[str, Any]) -> dict[str, str] | None:
@@ -78,6 +86,29 @@ def verify_kick_signature(
         return False
 
 
+def is_fresh_timestamp(timestamp: str) -> bool:
+    """Check that an RFC 3339 webhook timestamp is close to the current time.
+
+    Args:
+        timestamp: Kick-Event-Message-Timestamp header value.
+
+    Returns:
+        True when the timestamp parses and is within the accepted window.
+    """
+    # datetime only understands microseconds; RFC 3339 allows more digits.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", timestamp.strip())
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        sent_at = datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    if sent_at.tzinfo is None:
+        return False
+    age = (datetime.now(timezone.utc) - sent_at).total_seconds()
+    return abs(age) <= MAX_WEBHOOK_AGE_SECONDS
+
+
 class KickLivePlatform(ProxyLivePlatform):
     """Receive Kick chat webhooks and forward messages to Open-LLM-VTuber."""
 
@@ -91,7 +122,7 @@ class KickLivePlatform(ProxyLivePlatform):
         webhook_path: str = "/kick/events",
         include_author: bool = True,
         verify_signatures: bool = True,
-        proxy_url: str = "ws://localhost:12393/proxy-ws",
+        proxy_url: str = DEFAULT_PROXY_URL,
     ) -> None:
         """Initialize the Kick integration.
 
@@ -125,7 +156,8 @@ class KickLivePlatform(ProxyLivePlatform):
         self._access_token: str | None = None
         self._public_key_pem: str | None = None
         self._web_runner: web.AppRunner | None = None
-        self._seen_message_ids: set[str] = set()
+        self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
+        self._public_key_refreshed_at = float("-inf")
 
     async def _api_request(
         self, method: str, url: str, **kwargs: Any
@@ -214,6 +246,40 @@ class KickLivePlatform(ProxyLivePlatform):
             )
         return str(key)
 
+    async def _refresh_public_key(self) -> bool:
+        """Fetch the public key again, in case Kick rotated it.
+
+        Returns:
+            True when a different key was obtained.
+        """
+        now = time.monotonic()
+        # Bounded so that forged requests cannot make us hammer Kick's API.
+        if now - self._public_key_refreshed_at < PUBLIC_KEY_REFRESH_INTERVAL_SECONDS:
+            return False
+        self._public_key_refreshed_at = now
+        try:
+            key = await self._fetch_public_key()
+        except Exception as exc:
+            logger.error(f"Could not refresh the Kick public key: {exc}")
+            return False
+        changed = key != self._public_key_pem
+        self._public_key_pem = key
+        return changed
+
+    async def _has_valid_signature(self, request: web.Request, raw_body: bytes) -> bool:
+        """Verify the webhook signature, retrying once with a fresh key."""
+
+        def verify() -> bool:
+            return verify_kick_signature(
+                self._public_key_pem,
+                request.headers.get("Kick-Event-Message-Id", ""),
+                request.headers.get("Kick-Event-Message-Timestamp", ""),
+                raw_body,
+                request.headers.get("Kick-Event-Signature", ""),
+            )
+
+        return verify() or (await self._refresh_public_key() and verify())
+
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         """Handle one Kick webhook POST request."""
         raw_body = await request.read()
@@ -223,35 +289,37 @@ class KickLivePlatform(ProxyLivePlatform):
         if self._verify_signatures:
             if not self._public_key_pem:
                 return web.Response(status=503, text="Kick public key unavailable")
-            valid = verify_kick_signature(
-                self._public_key_pem,
-                request.headers.get("Kick-Event-Message-Id", ""),
-                request.headers.get("Kick-Event-Message-Timestamp", ""),
-                raw_body,
-                request.headers.get("Kick-Event-Signature", ""),
-            )
-            if not valid:
+            if not await self._has_valid_signature(request, raw_body):
                 return web.Response(status=401, text="invalid signature")
+            if not is_fresh_timestamp(
+                request.headers.get("Kick-Event-Message-Timestamp", "")
+            ):
+                return web.Response(status=401, text="stale timestamp")
         try:
             payload = json.loads(raw_body)
-        except json.JSONDecodeError:
+        except ValueError:
             return web.Response(status=400, text="invalid json")
+        if not isinstance(payload, dict):
+            return web.Response(status=400, text="invalid payload")
         message = extract_kick_chat_message(payload)
         if message is None:
             return web.Response(status=202)
-        if message["id"] and message["id"] in self._seen_message_ids:
-            return web.Response(status=200)
-        if message["id"]:
-            self._seen_message_ids.add(message["id"])
-            if len(self._seen_message_ids) > 2000:
-                self._seen_message_ids.clear()
-                self._seen_message_ids.add(message["id"])
+        key = message["id"] or request.headers.get("Kick-Event-Message-Id", "")
+        if key:
+            if key in self._seen_message_ids:
+                return web.Response(status=200)
+            self._seen_message_ids[key] = None
+            if len(self._seen_message_ids) > MAX_REMEMBERED_MESSAGES:
+                self._seen_message_ids.popitem(last=False)
         text = (
             f"{message['author']}: {message['text']}"
             if self._include_author
             else message["text"]
         )
-        await self._send_to_proxy(text)
+        if not await self._send_to_proxy(text):
+            # Forget it so that Kick's retry is delivered.
+            self._seen_message_ids.pop(key, None)
+            return web.Response(status=503, text="proxy unavailable")
         return web.Response(status=200)
 
     async def _start_webhook_server(self) -> None:
@@ -265,6 +333,15 @@ class KickLivePlatform(ProxyLivePlatform):
         logger.info(
             f"Kick webhook listener running at http://{self._webhook_host}:{self._webhook_port}{self._webhook_path}"
         )
+        if not self._verify_signatures and self._webhook_host not in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        ):
+            logger.warning(
+                "Kick signature verification is off: anyone who can reach "
+                f"{self._webhook_host}:{self._webhook_port} can inject chat messages"
+            )
         logger.warning(
             "Kick requires this webhook path to be publicly reachable and configured in the Kick Developer portal"
         )

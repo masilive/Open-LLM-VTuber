@@ -49,15 +49,22 @@ class ProxyHandler:
                 # Create session if not exists
                 if not self._session:
                     self._session = aiohttp.ClientSession()
-                self.server_ws = await self._session.ws_connect(self.server_url)
+                # Proxied audio replies exceed aiohttp's 4 MiB default.
+                self.server_ws = await self._session.ws_connect(
+                    self.server_url, max_msg_size=0
+                )
                 self.connected = True
                 logger.info(f"Proxy connected to server at {self.server_url}")
 
                 # Initialize message queue with our forward function
                 self.message_queue.initialize(self.forward_with_broadcast)
 
-                # Start heartbeat task
-                self._heartbeat_task = asyncio.create_task(self._maintain_connection())
+                # Start one heartbeat task; it survives reconnects
+                self._running = True
+                if not self._heartbeat_task or self._heartbeat_task.done():
+                    self._heartbeat_task = asyncio.create_task(
+                        self._maintain_connection()
+                    )
 
                 # Start task to receive messages from server
                 self.server_task = asyncio.create_task(self.forward_server_messages())
@@ -107,7 +114,12 @@ class ProxyHandler:
 
         # Ensure server connection is established
         if not self.connected:
-            await self.connect_to_server()
+            try:
+                await self.connect_to_server()
+            except Exception:
+                self.clients.pop(client_id, None)
+                await websocket.close(code=1011)
+                return
 
         if self.connected:
             try:
@@ -120,6 +132,9 @@ class ProxyHandler:
             # Handle messages from this client
             while True:
                 message = await websocket.receive_json()
+                if not isinstance(message, dict):
+                    logger.warning("Ignoring proxy message that is not an object")
+                    continue
 
                 # Process text-input messages through the queue
                 if message.get("type") == "text-input":
@@ -165,7 +180,7 @@ class ProxyHandler:
         self._running = False
 
         # Cancel heartbeat task
-        if self._heartbeat_task:
+        if self._heartbeat_task and self._heartbeat_task is not asyncio.current_task():
             self._heartbeat_task.cancel()
             try:
                 await self._heartbeat_task
@@ -278,7 +293,8 @@ class ProxyHandler:
 
         logger.debug(f"Broadcasting to clients (excluding {exclude_client}): {log_msg}")
 
-        for client_id, websocket in self.clients.items():
+        # Copy: clients can connect or leave while a send is awaited.
+        for client_id, websocket in list(self.clients.items()):
             # Skip the excluded client
             if exclude_client and client_id == exclude_client:
                 continue

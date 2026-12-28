@@ -1,5 +1,5 @@
 # config_manager/asr.py
-from pydantic import ValidationInfo, Field, model_validator
+from pydantic import Field, model_validator, field_validator
 from typing import Literal, Optional, Dict, ClassVar
 from .i18n import I18nMixin, Description
 
@@ -210,6 +210,22 @@ class SherpaOnnxASRConfig(I18nMixin):
     num_threads: int = Field(4, alias="num_threads")
     use_itn: bool = Field(True, alias="use_itn")
     provider: Literal["cpu", "cuda", "rocm"] = Field("cpu", alias="provider")
+    hotwords_file: str = Field("", alias="hotwords_file")
+    hotwords_score: float = Field(1.5, alias="hotwords_score")
+    modeling_unit: str = Field("", alias="modeling_unit")
+    bpe_vocab: str = Field("", alias="bpe_vocab")
+    whisper_language: str = Field("", alias="whisper_language")
+    whisper_task: Literal["transcribe", "translate"] = Field(
+        "transcribe", alias="whisper_task"
+    )
+    whisper_tail_paddings: int = Field(-1, alias="whisper_tail_paddings")
+    blank_penalty: float = Field(0.0, alias="blank_penalty")
+    decoding_method: Literal["greedy_search", "modified_beam_search"] = Field(
+        "greedy_search", alias="decoding_method"
+    )
+    debug: bool = Field(False, alias="debug")
+    sample_rate: int = Field(16000, alias="sample_rate")
+    feature_dim: int = Field(80, alias="feature_dim")
 
     DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
         "model_type": Description(
@@ -257,54 +273,62 @@ class SherpaOnnxASRConfig(I18nMixin):
             en="Provider for inference (cpu or cuda) (cuda option needs additional settings. Please check our docs)",
             zh="推理平台（cpu 或 cuda）(cuda 需要额外配置，请参考文档)",
         ),
+        "hotwords_file": Description(en="Path to hotwords file", zh="热词文件路径"),
+        "hotwords_score": Description(en="Score for hotwords", zh="热词得分"),
+        "modeling_unit": Description(
+            en="Modeling unit for hotwords", zh="热词的建模单元"
+        ),
+        "bpe_vocab": Description(en="Path to BPE vocabulary", zh="BPE 词表路径"),
+        "whisper_language": Description(
+            en="Language for Whisper models", zh="Whisper 模型的语言"
+        ),
+        "whisper_task": Description(
+            en="Whisper task (transcribe or translate)",
+            zh="Whisper 任务（transcribe 或 translate）",
+        ),
+        "whisper_tail_paddings": Description(
+            en="Tail padding frames for Whisper", zh="Whisper 尾部填充帧数"
+        ),
+        "blank_penalty": Description(en="Penalty for blank symbol", zh="空白符惩罚"),
+        "decoding_method": Description(
+            en="Decoding method (greedy_search or modified_beam_search)",
+            zh="解码方法（greedy_search 或 modified_beam_search）",
+        ),
+        "debug": Description(en="Show debug messages", zh="显示调试信息"),
+        "sample_rate": Description(en="Model sample rate", zh="模型采样率"),
+        "feature_dim": Description(en="Feature dimension", zh="特征维度"),
     }
 
+    @field_validator(
+        "hotwords_file",
+        "modeling_unit",
+        "bpe_vocab",
+        "whisper_language",
+        mode="before",
+    )
+    def empty_when_unset(cls, v):
+        """sherpa-onnx needs an empty string, not a YAML null."""
+        return "" if v is None else v
+
     @model_validator(mode="after")
-    def check_model_paths(cls, values: "SherpaOnnxASRConfig", info: ValidationInfo):
-        model_type = values.model_type
-
-        if model_type == "transducer":
-            if not all([values.encoder, values.decoder, values.joiner, values.tokens]):
-                raise ValueError(
-                    "encoder, decoder, joiner, and tokens must be provided for transducer model type"
-                )
-        elif model_type == "paraformer":
-            if not all([values.paraformer, values.tokens]):
-                raise ValueError(
-                    "paraformer and tokens must be provided for paraformer model type"
-                )
-        elif model_type == "nemo_ctc":
-            if not all([values.nemo_ctc, values.tokens]):
-                raise ValueError(
-                    "nemo_ctc and tokens must be provided for nemo_ctc model type"
-                )
-        elif model_type == "wenet_ctc":
-            if not all([values.wenet_ctc, values.tokens]):
-                raise ValueError(
-                    "wenet_ctc and tokens must be provided for wenet_ctc model type"
-                )
-        elif model_type == "tdnn_ctc":
-            if not all([values.tdnn_model, values.tokens]):
-                raise ValueError(
-                    "tdnn_model and tokens must be provided for tdnn_ctc model type"
-                )
-        elif model_type == "whisper":
-            if not all([values.whisper_encoder, values.whisper_decoder, values.tokens]):
-                raise ValueError(
-                    "whisper_encoder, whisper_decoder, and tokens must be provided for whisper model type"
-                )
-        elif model_type == "sense_voice":
-            if not all([values.sense_voice, values.tokens]):
-                raise ValueError(
-                    "sense_voice and tokens must be provided for sense_voice model type"
-                )
-        elif model_type == "fire_red_asr":
-            if not all([values.fire_red_asr_encoder, values.fire_red_asr_decoder, values.tokens]):
-                raise ValueError(
-                    "fire_red_asr_encoder, fire_red_asr_decoder, and tokens must be provided for fire_red_asr model type"
-                )
-
-        return values
+    def check_model_paths(self) -> "SherpaOnnxASRConfig":
+        """Require the files used by the selected model type."""
+        required = {
+            "transducer": ("encoder", "decoder", "joiner"),
+            "paraformer": ("paraformer",),
+            "nemo_ctc": ("nemo_ctc",),
+            "wenet_ctc": ("wenet_ctc",),
+            "tdnn_ctc": ("tdnn_model",),
+            "whisper": ("whisper_encoder", "whisper_decoder"),
+            "sense_voice": ("sense_voice",),
+            "fire_red_asr": ("fire_red_asr_encoder", "fire_red_asr_decoder"),
+        }
+        names = (*required[self.model_type], "tokens")
+        if not all(getattr(self, name) for name in names):
+            raise ValueError(
+                f"{', '.join(names)} must be provided for {self.model_type} model type"
+            )
+        return self
 
 
 class ASRConfig(I18nMixin):
@@ -353,23 +377,11 @@ class ASRConfig(I18nMixin):
     }
 
     @model_validator(mode="after")
-    def check_asr_config(cls, values: "ASRConfig", info: ValidationInfo):
-        asr_model = values.asr_model
-
-        # Only validate the selected ASR model
-        if asr_model == "AzureASR" and values.azure_asr is not None:
-            values.azure_asr.model_validate(values.azure_asr.model_dump())
-        elif asr_model == "Faster-Whisper" and values.faster_whisper is not None:
-            values.faster_whisper.model_validate(values.faster_whisper.model_dump())
-        elif asr_model == "WhisperCPP" and values.whisper_cpp is not None:
-            values.whisper_cpp.model_validate(values.whisper_cpp.model_dump())
-        elif asr_model == "Whisper" and values.whisper is not None:
-            values.whisper.model_validate(values.whisper.model_dump())
-        elif asr_model == "FunASR" and values.fun_asr is not None:
-            values.fun_asr.model_validate(values.fun_asr.model_dump())
-        elif asr_model == "GroqWhisperASR" and values.groq_whisper_asr is not None:
-            values.groq_whisper_asr.model_validate(values.groq_whisper_asr.model_dump())
-        elif asr_model == "SherpaOnnxASR" and values.sherpa_onnx_asr is not None:
-            values.sherpa_onnx_asr.model_validate(values.sherpa_onnx_asr.model_dump())
-
-        return values
+    def check_selected_engine(self) -> "ASRConfig":
+        """Require the settings section of the selected engine."""
+        if getattr(self, self.asr_model) is None:
+            raise ValueError(
+                f"asr_config.asr_model is '{self.asr_model}' but the "
+                f"'{self.asr_model}' section is missing"
+            )
+        return self

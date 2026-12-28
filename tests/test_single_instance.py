@@ -114,6 +114,14 @@ def test_posix_default_lock_path(monkeypatch: pytest.MonkeyPatch) -> None:
     assert default_lock_path() == Path("/tmp") / LOCK_FILENAME
 
 
+def test_windows_default_lock_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows uses the machine-wide Windows temporary directory."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", "system-root")
+
+    assert default_lock_path() == Path("system-root") / "Temp" / LOCK_FILENAME
+
+
 def test_acquire_and_release_are_idempotent(tmp_path: Path) -> None:
     """Repeated acquire/release calls are safe for lifecycle cleanup paths."""
     lock = SingleInstanceLock(tmp_path / "server.lock")

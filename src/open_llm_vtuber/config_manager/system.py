@@ -1,6 +1,6 @@
 # config_manager/system.py
 from pydantic import Field, model_validator
-from typing import Dict, ClassVar
+from typing import Dict, ClassVar, List
 from .i18n import I18nMixin, Description
 
 
@@ -13,6 +13,7 @@ class SystemConfig(I18nMixin):
     config_alts_dir: str = Field(..., alias="config_alts_dir")
     tool_prompts: Dict[str, str] = Field(..., alias="tool_prompts")
     enable_proxy: bool = Field(False, alias="enable_proxy")
+    allowed_origins: List[str] = Field(default_factory=list, alias="allowed_origins")
 
     DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
         "conf_version": Description(en="Configuration version", zh="配置文件版本"),
@@ -29,11 +30,15 @@ class SystemConfig(I18nMixin):
             en="Enable proxy mode for multiple clients",
             zh="启用代理模式以支持多个客户端使用一个 ws 连接",
         ),
+        "allowed_origins": Description(
+            en="Extra browser origins allowed to use WebSocket and upload endpoints",
+            zh="允许使用 WebSocket 和上传接口的额外浏览器来源",
+        ),
     }
 
     @model_validator(mode="after")
-    def check_port(cls, values):
-        port = values.port
-        if port < 0 or port > 65535:
+    def check_port(self) -> "SystemConfig":
+        """Require a port number the operating system accepts."""
+        if self.port < 0 or self.port > 65535:
             raise ValueError("Port must be between 0 and 65535")
-        return values
+        return self

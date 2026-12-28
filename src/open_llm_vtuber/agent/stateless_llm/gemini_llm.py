@@ -14,7 +14,7 @@ from google.genai import types
 from loguru import logger
 
 from ...mcpp.types import ToolCallFunctionObject, ToolCallObject
-from .stateless_llm_interface import StatelessLLMInterface
+from .stateless_llm_interface import LLMErrorMessage, StatelessLLMInterface
 
 _DATA_URL_PATTERN = re.compile(
     r"^data:(?P<mime_type>[^;,]+);base64,(?P<data>.+)$", re.DOTALL
@@ -306,6 +306,7 @@ class AsyncLLM(StatelessLLMInterface):
         function_call: types.FunctionCall,
         index: int,
         thought_signature: bytes | None = None,
+        first_call_index: int = 0,
     ) -> ToolCallObject:
         """Convert a Gemini function call into the project's OpenAI-style type."""
         arguments = function_call.args or {}
@@ -313,7 +314,7 @@ class AsyncLLM(StatelessLLMInterface):
         if thought_signature:
             provider_data["thought_signature"] = thought_signature
         return ToolCallObject(
-            id=function_call.id or f"gemini-function-call-{index}",
+            id=function_call.id or f"gemini-function-call-{first_call_index + index}",
             type="function",
             index=index,
             function=ToolCallFunctionObject(
@@ -385,6 +386,7 @@ class AsyncLLM(StatelessLLMInterface):
         model: str,
         contents: list[types.Content],
         generation_config: types.GenerateContentConfig,
+        first_call_index: int = 0,
     ) -> AsyncIterator[str | list[ToolCallObject]]:
         """Stream one completion attempt for a specific Gemini model.
 
@@ -392,6 +394,8 @@ class AsyncLLM(StatelessLLMInterface):
             model: Gemini model identifier for this attempt.
             contents: Gemini-native conversation contents.
             generation_config: Gemini generation configuration.
+            first_call_index: Number of tool calls already in the history, so
+                that generated tool-call IDs stay unique across tool rounds.
 
         Yields:
             Incremental text chunks followed by complete tool calls when present.
@@ -431,6 +435,7 @@ class AsyncLLM(StatelessLLMInterface):
                         function_call,
                         index,
                         thought_signature=thought_signature,
+                        first_call_index=first_call_index,
                     )
                     for index, (function_call, thought_signature) in enumerate(
                         function_calls
@@ -478,8 +483,12 @@ class AsyncLLM(StatelessLLMInterface):
             )
         except Exception as exc:
             logger.exception(f"Unexpected Gemini request preparation error: {exc}")
-            yield "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
+            yield LLMErrorMessage(
+                "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
+            )
             return
+
+        previous_calls = sum(len(m.get("tool_calls") or []) for m in messages)
 
         candidate_models = self._candidate_models()
         if not candidate_models:
@@ -491,7 +500,7 @@ class AsyncLLM(StatelessLLMInterface):
             emitted_content = False
             try:
                 async for event in self._stream_completion(
-                    model, contents, generation_config
+                    model, contents, generation_config, previous_calls
                 ):
                     emitted_content = True
                     yield event
@@ -540,7 +549,11 @@ class AsyncLLM(StatelessLLMInterface):
                     model,
                     exc,
                 )
-                yield "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
+                yield LLMErrorMessage(
+                    "Error calling the Gemini endpoint: Unexpected error while generating response. See the logs for details."
+                )
                 return
 
-        yield "Error calling the Gemini endpoint: Error occurred while generating response. See the logs for details."
+        yield LLMErrorMessage(
+            "Error calling the Gemini endpoint: Error occurred while generating response. See the logs for details."
+        )

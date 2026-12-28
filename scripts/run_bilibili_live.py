@@ -9,6 +9,7 @@ sys.path.insert(0, project_root)
 
 from src.open_llm_vtuber.live.bilibili_live import BiliBiliLivePlatform
 from src.open_llm_vtuber.config_manager.utils import read_yaml, validate_config
+from src.open_llm_vtuber.live.proxy_platform import build_proxy_url
 
 
 async def main():
@@ -37,15 +38,21 @@ async def main():
         logger.info(f"Connecting to BiliBili Live rooms: {bilibili_config.room_ids}")
 
         # Initialize and run the BiliBili Live platform
+        system_config = config.system_config
+        if not system_config.enable_proxy:
+            logger.warning(
+                "system_config.enable_proxy is false: the server has no /proxy-ws"
+            )
         platform = BiliBiliLivePlatform(
-            room_ids=bilibili_config.room_ids, sessdata=bilibili_config.sessdata
+            room_ids=bilibili_config.room_ids,
+            sessdata=bilibili_config.sessdata,
+            proxy_url=build_proxy_url(system_config.host, system_config.port),
         )
 
         await platform.run()
 
     except ImportError as e:
         logger.error(f"Failed to import required modules: {e}")
-        logger.error("Make sure you have installed blivedm with: pip install blivedm")
     except Exception as e:
         logger.error(f"Error starting BiliBili Live client: {e}")
         import traceback
@@ -59,4 +66,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logger.info("Shutting down BiliBili Live platform")
 
-# Usage: uv run python -m src.open_llm_vtuber.live.run_bilibili_live
+# Usage: uv run python scripts/run_bilibili_live.py

@@ -7,8 +7,12 @@ class AudioRecorder {
     }
 
     async start() {
+        let stream = null;
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({
+            if (!navigator.mediaDevices?.getUserMedia) {
+                throw new Error('Microphone access needs HTTPS or localhost');
+            }
+            stream = await navigator.mediaDevices.getUserMedia({
                 audio: {
                     channelCount: 1,
                     sampleRate: 16000
@@ -16,40 +20,45 @@ class AudioRecorder {
             });
             this.mediaRecorder = new MediaRecorder(stream);
             this.audioChunks = [];
-            this.isRecording = true;
 
             this.mediaRecorder.addEventListener("dataavailable", (event) => {
                 this.audioChunks.push(event.data);
             });
 
             this.mediaRecorder.start();
+            this.isRecording = true;
             return true;
         } catch (error) {
+            // Release the microphone if recording could not start.
+            stream?.getTracks().forEach(track => track.stop());
             console.error("Error starting recording:", error);
             throw error;
         }
     }
 
     async stop() {
-        return new Promise(async (resolve) => {
-            this.mediaRecorder.addEventListener("stop", async () => {
-                const audioBlob = new Blob(this.audioChunks, { type: 'audio/wav' });
-                this.isRecording = false;
+        const mediaRecorder = this.mediaRecorder;
+        if (!mediaRecorder) {
+            throw new Error('Not recording');
+        }
 
-                // Convert to WAV with correct format
-                const arrayBuffer = await audioBlob.arrayBuffer();
-                const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
-
-                // Create WAV file
-                const wavBuffer = await this.createWAV(audioBuffer);
-                const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
-
-                resolve(wavBlob);
+        // The recorder stops by itself if the microphone goes away.
+        if (mediaRecorder.state !== 'inactive') {
+            await new Promise((resolve) => {
+                mediaRecorder.addEventListener("stop", resolve, { once: true });
+                mediaRecorder.stop();
             });
+        }
+        mediaRecorder.stream.getTracks().forEach(track => track.stop());
+        this.isRecording = false;
 
-            this.mediaRecorder.stop();
-            this.mediaRecorder.stream.getTracks().forEach(track => track.stop());
-        });
+        // Convert to WAV with correct format
+        const audioBlob = new Blob(this.audioChunks, { type: mediaRecorder.mimeType });
+        const arrayBuffer = await audioBlob.arrayBuffer();
+        const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+
+        const wavBuffer = await this.createWAV(audioBuffer);
+        return new Blob([wavBuffer], { type: 'audio/wav' });
     }
 
     async createWAV(audioBuffer) {

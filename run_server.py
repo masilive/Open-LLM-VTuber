@@ -47,7 +47,8 @@ def init_logger(console_log_level: str = "INFO") -> None:
         level="DEBUG",
         format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} | {message} | {extra}",
         backtrace=True,
-        diagnose=True,
+        # diagnose would dump local variables, including API keys, into the log.
+        diagnose=False,
     )
 
 
@@ -164,7 +165,7 @@ def _run_server(console_log_level: str) -> None:
     )
 
 
-@logger.catch
+@logger.catch(onerror=lambda _: sys.exit(1))
 def run(console_log_level: str):
     init_logger(console_log_level)
     logger.info(f"Open-LLM-VTuber, version v{get_version()}")

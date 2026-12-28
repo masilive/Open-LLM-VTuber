@@ -22,14 +22,12 @@ class LivePlatformInterface(ABC):
         Returns:
             bool: True if connection successful, False otherwise
         """
-        pass
 
     @abstractmethod
     async def disconnect(self) -> None:
         """
         Disconnect from the proxy server.
         """
-        pass
 
     @abstractmethod
     async def send_message(self, text: str) -> bool:
@@ -42,7 +40,6 @@ class LivePlatformInterface(ABC):
         Returns:
             bool: True if message was sent successfully, False otherwise
         """
-        pass
 
     @abstractmethod
     async def register_message_handler(
@@ -54,7 +51,6 @@ class LivePlatformInterface(ABC):
         Args:
             handler: Callback function that takes a message dict as parameter
         """
-        pass
 
     @abstractmethod
     async def start_receiving(self) -> None:
@@ -62,7 +58,6 @@ class LivePlatformInterface(ABC):
         Start receiving messages from the proxy server.
         This method should typically be run in a separate task.
         """
-        pass
 
     @abstractmethod
     async def run(self) -> None:
@@ -71,7 +66,6 @@ class LivePlatformInterface(ABC):
         This should handle the complete lifecycle including connection,
         message receiving, and clean disconnection.
         """
-        pass
 
     @property
     @abstractmethod
@@ -82,7 +76,6 @@ class LivePlatformInterface(ABC):
         Returns:
             bool: True if connected, False otherwise
         """
-        pass
 
     @abstractmethod
     async def handle_incoming_messages(self, message: Dict[str, Any]) -> None:
@@ -92,7 +85,6 @@ class LivePlatformInterface(ABC):
         Args:
             message: The message received from the VTuber
         """
-        pass
 
 
 class MessageQueue:

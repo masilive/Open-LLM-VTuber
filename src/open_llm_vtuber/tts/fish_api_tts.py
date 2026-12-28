@@ -34,7 +34,7 @@ class TTSEngine(TTSInterface):
         """
 
         logger.info(
-            f"\nFish TTS API initialized with api key: {api_key} baseurl: {base_url} reference_id: {reference_id}, latency: {latency}"
+            f"Fish TTS API initialized with base_url: {base_url} reference_id: {reference_id}, latency: {latency}"
         )
 
         self.reference_id = reference_id
@@ -55,6 +55,7 @@ class TTSEngine(TTSInterface):
 
         except Exception as e:
             logger.critical(f"\nError: Fish TTS API fail to generate audio: {e}")
+            self.discard_partial_file(file_name)
             return None
 
         return file_name

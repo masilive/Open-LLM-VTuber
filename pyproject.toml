@@ -9,25 +9,25 @@ dependencies = [
     "azure-cognitiveservices-speech>=1.41.1",
     "chardet>=5.2.0",
     "cartesia>=2.0.0",
-    "edge-tts>=7.0.0",
+    "edge-tts>=7.4.3",
     "elevenlabs>=1.0.0",
-    "fastapi[standard]>=0.115.8",
+    # 0.142 adds OpenTelemetry to the runtime dependencies.
+    "fastapi[standard]>=0.134.0,<0.142",
+    "starlette>=1.3.1",
     "groq>=0.13.0",
     "httpx>=0.28.1",
     "langdetect>=1.0.9",
     "loguru>=0.7.2",
-    "mcp[cli]>=1.6.0",
+    "mcp[cli]>=1.28.1,<2",
     "numpy>=1.26.4,<2",
     "onnxruntime>=1.20.1",
     "openai>=1.57.4",
-    "pre-commit>=4.1.0",
     "pydub>=0.25.1",
     "pysbd>=0.3.4",
     "pyttsx3>=2.98",
     "pyyaml>=6.0.2",
     "requests>=2.32.3",
     "ruamel-yaml>=0.18.10",
-    "ruff>=0.8.6",
     "scipy>=1.14.1",
     "sherpa-onnx>=1.10.39",
     "soundfile>=0.12.1",
@@ -47,7 +47,7 @@ dependencies = [
 [project.optional-dependencies]
 bilibili = [
     "aiohttp>=3.10.0",
-    "Brotli~=1.1.0",
+    "Brotli>=1.2.0,<2",
     "yarl>=1.12.0,<2.0"
 ]
 youtube = [
@@ -56,6 +56,9 @@ youtube = [
 kick = [
     "aiohttp>=3.10.0",
     "cryptography>=46.0.0"
+]
+vad = [
+    "silero-vad>=5.1"
 ]
 
 [tool.pixi.project]
@@ -82,11 +85,32 @@ pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
+markers = ["e2e: drives the real server with a browser"]
+# Deprecations raised inside third-party packages that have no newer release
+# to move to. Everything raised by this project stays visible.
+filterwarnings = [
+    "ignore:invalid escape sequence:DeprecationWarning",
+    "ignore:invalid escape sequence:SyntaxWarning",
+    "ignore:_pytest.python.CallSpec2:DeprecationWarning",
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src", "upgrade_codes", "prompts", "scripts", "."]
+omit = ["tests/*", "benchmarks/*", ".venv/*", "frontend/*", "live2d-models/*", "models/*", "cache/*", "pytest*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
 
 [dependency-groups]
 dev = [
     "coverage==7.16.2",
-    "pytest==8.3.4",
-    "pytest-asyncio==0.25.3",
-    "pytest-cov==6.1.1",
+    "playwright>=1.55,<2",
+    "pre-commit>=4.1.0",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=1.3,<2",
+    "pytest-cov>=6.1.1,<8",
+    "ruff>=0.8.6",
 ]

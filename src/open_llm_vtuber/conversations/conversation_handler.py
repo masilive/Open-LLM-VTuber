@@ -32,6 +32,16 @@ async def handle_conversation_trigger(
 ) -> None:
     """Handle triggers that start a conversation"""
     metadata = None
+    group = chat_group_manager.get_client_group(client_uid)
+    is_group = bool(group) and len(group.members) > 1
+    # Use group_id as task key for group conversations, client_uid otherwise
+    task_key = group.group_id if is_group else client_uid
+    running = current_conversation_tasks.get(task_key)
+
+    if msg_type == "ai-speak-signal" and running and not running.done():
+        # A proactive prompt never cuts off a conversation in progress.
+        logger.debug(f"Ignoring proactive speak signal: {task_key} is busy")
+        return
 
     if msg_type == "ai-speak-signal":
         try:
@@ -71,31 +81,41 @@ async def handle_conversation_trigger(
     images = data.get("images")
     session_emoji = np.random.choice(EMOJI_LIST)
 
-    group = chat_group_manager.get_client_group(client_uid)
-    if group and len(group.members) > 1:
-        # Use group_id as task key for group conversations
-        task_key = group.group_id
-        if (
-            task_key not in current_conversation_tasks
-            or current_conversation_tasks[task_key].done()
-        ):
-            logger.info(f"Starting new group conversation for {task_key}")
+    # Sending the signal above yielded to the event loop.
+    running = current_conversation_tasks.get(task_key)
 
-            current_conversation_tasks[task_key] = asyncio.create_task(
-                process_group_conversation(
-                    client_contexts=client_contexts,
-                    client_connections=client_connections,
-                    broadcast_func=broadcast_to_group,
-                    group_members=group.members,
-                    initiator_client_uid=client_uid,
-                    user_input=user_input,
-                    images=images,
-                    session_emoji=session_emoji,
-                    metadata=metadata,
-                )
+    if is_group:
+        if running and not running.done():
+            logger.info(f"Ignoring input: conversation {task_key} is still running")
+            return
+
+        logger.info(f"Starting new group conversation for {task_key}")
+
+        def get_members() -> list:
+            current = chat_group_manager.get_group_by_id(task_key)
+            return list(current.members) if current else []
+
+        current_conversation_tasks[task_key] = asyncio.create_task(
+            process_group_conversation(
+                client_contexts=client_contexts,
+                client_connections=client_connections,
+                broadcast_func=broadcast_to_group,
+                group_members=list(group.members),
+                initiator_client_uid=client_uid,
+                user_input=user_input,
+                images=images,
+                session_emoji=session_emoji,
+                metadata=metadata,
+                group_id=task_key,
+                get_members=get_members,
             )
+        )
     else:
-        # Use client_uid as task key for individual conversations
+        if running and not running.done():
+            # Two replies at once would interleave audio and memory.
+            running.cancel()
+            await asyncio.wait({running})
+
         current_conversation_tasks[client_uid] = asyncio.create_task(
             process_single_conversation(
                 context=context,
@@ -115,32 +135,44 @@ async def handle_individual_interrupt(
     context: ServiceContext,
     heard_response: str,
 ):
-    if client_uid in current_conversation_tasks:
-        task = current_conversation_tasks[client_uid]
-        if task and not task.done():
-            task.cancel()
-            logger.info("🛑 Conversation task was successfully interrupted")
+    """Stop the client's running conversation and remember what was heard"""
+    task = current_conversation_tasks.get(client_uid)
+    if not task or task.done():
+        # Nothing to interrupt: the last reply stays as it is.
+        return
 
-        try:
-            context.agent_engine.handle_interrupt(heard_response)
-        except Exception as e:
-            logger.error(f"Error handling interrupt: {e}")
+    task.cancel()
+    await asyncio.wait({task})
+    logger.info("🛑 Conversation task was successfully interrupted")
 
-        if context.history_uid:
-            store_message(
-                conf_uid=context.character_config.conf_uid,
-                history_uid=context.history_uid,
-                role="ai",
-                content=heard_response,
-                name=context.character_config.character_name,
-                avatar=context.character_config.avatar,
-            )
-            store_message(
-                conf_uid=context.character_config.conf_uid,
-                history_uid=context.history_uid,
-                role="system",
-                content="[Interrupted by user]",
-            )
+    try:
+        context.agent_engine.handle_interrupt(heard_response)
+    except Exception as e:
+        logger.error(f"Error handling interrupt: {e}")
+
+    if context.history_uid:
+        _store_interrupt(context, context, heard_response)
+
+
+def _store_interrupt(
+    context: ServiceContext, speaker: ServiceContext, heard_response: str
+) -> None:
+    """Record an interrupted reply of ``speaker`` in the history of ``context``"""
+    if heard_response:
+        store_message(
+            conf_uid=context.character_config.conf_uid,
+            history_uid=context.history_uid,
+            role="ai",
+            content=heard_response,
+            name=speaker.character_config.character_name,
+            avatar=speaker.character_config.avatar,
+        )
+    store_message(
+        conf_uid=context.character_config.conf_uid,
+        history_uid=context.history_uid,
+        role="system",
+        content="[Interrupted by user]",
+    )
 
 
 async def handle_group_interrupt(
@@ -158,54 +190,44 @@ async def handle_group_interrupt(
 
     # Get state and speaker info before cancellation
     state = GroupConversationState.get_state(group_id)
-    current_speaker_uid = state.current_speaker_uid if state else None
-
-    # Get context from current speaker
-    context = None
+    speaker_uid = state.current_speaker_uid if state else None
     group = chat_group_manager.get_group_by_id(group_id)
-    if current_speaker_uid:
-        context = client_contexts.get(current_speaker_uid)
-        logger.info(f"Found current speaker context for {current_speaker_uid}")
-    if not context and group and group.members:
-        logger.warning(f"No context found for group {group_id}, using first member")
-        context = client_contexts.get(next(iter(group.members)))
+    members = list(group.members) if group else []
+
+    speaker = client_contexts.get(speaker_uid) if speaker_uid else None
+    if speaker:
+        logger.info(f"Found current speaker context for {speaker_uid}")
+    elif members:
+        logger.warning(f"No speaker context for group {group_id}, using first member")
+        speaker_uid = members[0]
+        speaker = client_contexts.get(speaker_uid)
 
     # Now cancel the task
     task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        logger.info(f"🛑 Group conversation {group_id} cancelled successfully.")
+    await asyncio.wait({task})
+    logger.info(f"🛑 Group conversation {group_id} cancelled successfully.")
 
     current_conversation_tasks.pop(group_id, None)
     GroupConversationState.remove_state(group_id)  # Clean up state after we've used it
 
-    # Store messages with speaker info
-    if context and group:
-        for member_uid in group.members:
-            if member_uid in client_contexts:
-                try:
-                    member_ctx = client_contexts[member_uid]
-                    member_ctx.agent_engine.handle_interrupt(heard_response)
-                    store_message(
-                        conf_uid=member_ctx.character_config.conf_uid,
-                        history_uid=member_ctx.history_uid,
-                        role="ai",
-                        content=heard_response,
-                        name=context.character_config.character_name,
-                        avatar=context.character_config.avatar,
-                    )
-                    store_message(
-                        conf_uid=member_ctx.character_config.conf_uid,
-                        history_uid=member_ctx.history_uid,
-                        role="system",
-                        content="[Interrupted by user]",
-                    )
-                except Exception as e:
-                    logger.error(f"Error handling interrupt for {member_uid}: {e}")
+    if speaker:
+        # The speaker goes first: agents may be shared, and only the first
+        # call of an interrupt counts. Others did not say the heard words.
+        ordered = sorted(members, key=lambda uid: uid != speaker_uid)
+        for member_uid in ordered:
+            member_context = client_contexts.get(member_uid)
+            if not member_context:
+                continue
+            try:
+                member_context.agent_engine.handle_interrupt(
+                    heard_response if member_uid == speaker_uid else ""
+                )
+                _store_interrupt(member_context, speaker, heard_response)
+            except Exception as e:
+                logger.error(f"Error handling interrupt for {member_uid}: {e}")
 
     await broadcast_to_group(
-        list(group.members),
+        members,
         {
             "type": "interrupt-signal",
             "text": "conversation-interrupted",

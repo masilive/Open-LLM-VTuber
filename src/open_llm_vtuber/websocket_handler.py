@@ -20,6 +20,7 @@ from .chat_history_manager import (
     get_history,
     delete_history,
     get_history_list,
+    history_exists,
 )
 from .config_manager.utils import scan_config_alts_directory, scan_bg_directory
 from .conversations.conversation_handler import (
@@ -165,7 +166,9 @@ class WebSocketHandler:
             json.dumps(
                 {
                     "type": "set-model-and-conf",
-                    "model_info": session_service_context.live2d_model.model_info,
+                    "model_info": session_service_context.live2d_model.model_info
+                    if session_service_context.live2d_model
+                    else None,
                     "conf_name": session_service_context.character_config.conf_name,
                     "conf_uid": session_service_context.character_config.conf_uid,
                     "client_uid": client_uid,
@@ -202,6 +205,8 @@ class WebSocketHandler:
             tool_adapter=self.default_context_cache.tool_adapter,
             send_text=send_text,
             client_uid=client_uid,
+            tool_manager=self.default_context_cache.tool_manager,
+            mcp_prompt=self.default_context_cache.mcp_prompt,
         )
         return session_service_context
 
@@ -219,6 +224,9 @@ class WebSocketHandler:
             while True:
                 try:
                     data = await websocket.receive_json()
+                    if not isinstance(data, dict):
+                        logger.error("WebSocket message is not a JSON object")
+                        continue
                     message_handler.handle_message(client_uid, data)
                     await self._route_message(websocket, client_uid, data)
                 except WebSocketDisconnect:
@@ -228,9 +236,7 @@ class WebSocketHandler:
                     continue
                 except Exception as e:
                     logger.error(f"Error processing message: {e}")
-                    await websocket.send_text(
-                        json.dumps({"type": "error", "message": str(e)})
-                    )
+                    await self._send_error(websocket)
                     continue
 
         except WebSocketDisconnect:
@@ -303,13 +309,22 @@ class WebSocketHandler:
                 await self._dispatch_message(websocket, client_uid, data)
             except Exception as e:
                 logger.error(f"Error processing buffered message: {e}")
-                await websocket.send_text(
-                    json.dumps({"type": "error", "message": str(e)})
-                )
+                await self._send_error(websocket)
             index += 1
 
         self.initializing_clients.discard(client_uid)
         self.pending_client_messages.pop(client_uid, None)
+
+    async def _send_error(self, websocket: WebSocket) -> None:
+        """Report a failed request without echoing internal exception text."""
+        await websocket.send_text(
+            json.dumps(
+                {
+                    "type": "error",
+                    "message": "The server could not process that request. See the server log.",
+                }
+            )
+        )
 
     async def _handle_group_operation(
         self, websocket: WebSocket, client_uid: str, data: dict
@@ -331,62 +346,47 @@ class WebSocketHandler:
 
     async def handle_disconnect(self, client_uid: str) -> None:
         """Handle client disconnection"""
-        group = self.chat_group_manager.get_client_group(client_uid)
-        if group:
-            await handle_group_interrupt(
-                group_id=group.group_id,
-                heard_response="",
-                current_conversation_tasks=self.current_conversation_tasks,
+        try:
+            group = self.chat_group_manager.get_client_group(client_uid)
+            if group:
+                await handle_group_interrupt(
+                    group_id=group.group_id,
+                    heard_response="",
+                    current_conversation_tasks=self.current_conversation_tasks,
+                    chat_group_manager=self.chat_group_manager,
+                    client_contexts=self.client_contexts,
+                    broadcast_to_group=self.broadcast_to_group,
+                )
+
+            await handle_client_disconnect(
+                client_uid=client_uid,
                 chat_group_manager=self.chat_group_manager,
-                client_contexts=self.client_contexts,
-                broadcast_to_group=self.broadcast_to_group,
+                client_connections=self.client_connections,
+                send_group_update=self.send_group_update,
             )
+        finally:
+            # Local state must go even if notifying other members failed.
+            await self._release_client(client_uid)
+            logger.info(f"Client {client_uid} disconnected")
 
-        await handle_client_disconnect(
-            client_uid=client_uid,
-            chat_group_manager=self.chat_group_manager,
-            client_connections=self.client_connections,
-            send_group_update=self.send_group_update,
-        )
-
-        # Clean up client data and close engine resources before dropping the reference.
-        context = self.client_contexts.get(client_uid)
+    async def _release_client(self, client_uid: str) -> None:
+        """Drop every per-client resource."""
+        context = self.client_contexts.pop(client_uid, None)
         self.client_connections.pop(client_uid, None)
-        self.client_contexts.pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
         self.pending_client_messages.pop(client_uid, None)
         self.initializing_clients.discard(client_uid)
-        if client_uid in self.current_conversation_tasks:
-            task = self.current_conversation_tasks[client_uid]
-            if task and not task.done():
-                task.cancel()
-            self.current_conversation_tasks.pop(client_uid, None)
-
+        self.chat_group_manager.client_group_map.pop(client_uid, None)
+        task = self.current_conversation_tasks.pop(client_uid, None)
+        if task and not task.done():
+            task.cancel()
+        message_handler.cleanup_client(client_uid)
         if context:
             await context.close()
-
-        logger.info(f"Client {client_uid} disconnected")
-        message_handler.cleanup_client(client_uid)
 
     async def _cleanup_failed_connection(self, client_uid: str) -> None:
         """Clean up failed connection data"""
-        context = self.client_contexts.get(client_uid)
-        self.client_connections.pop(client_uid, None)
-        self.client_contexts.pop(client_uid, None)
-        self.received_data_buffers.pop(client_uid, None)
-        self.chat_group_manager.client_group_map.pop(client_uid, None)
-        self.pending_client_messages.pop(client_uid, None)
-        self.initializing_clients.discard(client_uid)
-        if context:
-            await context.close()
-
-        if client_uid in self.current_conversation_tasks:
-            task = self.current_conversation_tasks[client_uid]
-            if task and not task.done():
-                task.cancel()
-            self.current_conversation_tasks.pop(client_uid, None)
-
-        message_handler.cleanup_client(client_uid)
+        await self._release_client(client_uid)
 
     async def broadcast_to_group(
         self, group_members: list[str], message: dict, exclude_uid: str = None
@@ -454,7 +454,10 @@ class WebSocketHandler:
     ) -> None:
         """Handle request for chat history list"""
         context = self.client_contexts[client_uid]
-        histories = get_history_list(context.character_config.conf_uid)
+        # Reading every history file would stall audio for all clients.
+        histories = await asyncio.to_thread(
+            get_history_list, context.character_config.conf_uid
+        )
         await websocket.send_text(
             json.dumps({"type": "history-list", "histories": histories})
         )
@@ -468,6 +471,9 @@ class WebSocketHandler:
             return
 
         context = self.client_contexts[client_uid]
+        if not history_exists(context.character_config.conf_uid, history_uid):
+            logger.warning(f"Ignoring request for unknown history: {history_uid!r}")
+            return
         # Update history_uid in service context
         context.history_uid = history_uid
         context.agent_engine.set_memory_from_history(
@@ -547,8 +553,14 @@ class WebSocketHandler:
         """Handle incoming raw audio data for VAD processing"""
         context = self.client_contexts[client_uid]
         chunk = data.get("audio", [])
-        if chunk:
-            for audio_bytes in context.vad_engine.detect_speech(chunk):
+        if chunk and not context.vad_engine:
+            logger.warning("Raw audio received but VAD is disabled")
+        elif chunk:
+            # Inference is CPU bound; detector state is private to this client.
+            segments = await asyncio.to_thread(
+                lambda: list(context.vad_engine.detect_speech(chunk))
+            )
+            for audio_bytes in segments:
                 if audio_bytes == b"<|PAUSE|>":
                     await websocket.send_text(
                         json.dumps({"type": "control", "text": "interrupt"})
@@ -648,7 +660,9 @@ class WebSocketHandler:
             json.dumps(
                 {
                     "type": "set-model-and-conf",
-                    "model_info": context.live2d_model.model_info,
+                    "model_info": context.live2d_model.model_info
+                    if context.live2d_model
+                    else None,
                     "conf_name": context.character_config.conf_name,
                     "conf_uid": context.character_config.conf_uid,
                     "client_uid": client_uid,
