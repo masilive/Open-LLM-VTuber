@@ -1,4 +1,5 @@
 import copy
+import warnings
 from collections import deque
 from enum import Enum
 
@@ -8,6 +9,12 @@ from loguru import logger
 from pydantic import BaseModel
 
 from .vad_interface import VADInterface
+
+# silero-vad loads its model with torch.jit.load, which torch announces as
+# deprecated on every load. Only an upstream release can change that call.
+warnings.filterwarnings(
+    "ignore", message=r"`torch\.jit\.load` is deprecated", category=FutureWarning
+)
 
 # Longest utterance kept in memory before it is handed over for transcription.
 MAX_UTTERANCE_SECONDS = 60
