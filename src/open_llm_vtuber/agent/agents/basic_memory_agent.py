@@ -162,6 +162,15 @@ class BasicMemoryAgent(AgentInterface):
         )
         return session
 
+    def observe_user_message(self, text: str) -> None:
+        """Apply the user's reply to tool calls waiting for approval.
+
+        Args:
+            text: The message as typed or transcribed.
+        """
+        if self._tool_executor:
+            self._tool_executor.approvals.answer(text)
+
     def set_system(self, system: str):
         """Set the system prompt."""
         logger.debug(f"Memory Agent: Setting system prompt: '''{system}'''")
@@ -209,6 +218,8 @@ class BasicMemoryAgent(AgentInterface):
         self._turn_replies = []
         self._group_context = None
         self._interrupt_handled = False
+        if self._tool_executor:
+            self._tool_executor.approvals.clear()
         # "system" entries are interrupt markers: give them the same role that
         # handle_interrupt uses, or the model would think it said them.
         roles = {
@@ -287,6 +298,11 @@ class BasicMemoryAgent(AgentInterface):
         text_prompt = self._to_text_prompt(input_data)
         if text_prompt:
             user_content.append({"type": "text", "text": text_prompt})
+
+        # Sent to the model for this reply only, never stored in memory.
+        note = self._tool_executor.approvals.note() if self._tool_executor else ""
+        if note:
+            user_content.append({"type": "text", "text": note})
 
         for img_data in input_data.images or []:
             if isinstance(img_data.data, str) and img_data.data.startswith(
@@ -582,6 +598,20 @@ class BasicMemoryAgent(AgentInterface):
             input_data: BatchInput,
         ) -> AsyncIterator[Union[str, Dict[str, Any]]]:
             """Process chat with memory and tools."""
+            executor = self._tool_executor
+            if executor:
+                executor.approvals.start_turn()
+            try:
+                async with aclosing(respond(input_data)) as outputs:
+                    async for output in outputs:
+                        yield output
+            finally:
+                if executor:
+                    executor.approvals.end_turn()
+
+        async def respond(
+            input_data: BatchInput,
+        ) -> AsyncIterator[Union[str, Dict[str, Any]]]:
             self.reset_interrupt()
             self._turn_replies = []
             self.last_response_failed = False

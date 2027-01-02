@@ -73,6 +73,11 @@ character_config:
         # 'Plus' means that it has the ability to call tools by using OpenAI API.
         use_mcpp: True
         mcp_enabled_servers: ["time", "ddg-search"] # Enabled MCP servers
+        # What the model may do with each tool: 'allow' runs it, 'confirm' waits until
+        # you reply "yes", 'deny' hides it from the model.
+        mcp_tool_policy:
+          default: 'allow' # for tools not listed below
+          tools: {} # e.g. {fetch_content: 'confirm', search: 'deny'}
 
       letta_agent:
         host: 'localhost' # Host address

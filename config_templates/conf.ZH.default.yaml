@@ -73,6 +73,11 @@ character_config:
         # 'Plus' 意味着它包含了通过 OpenAI API 调用工具的能力。
         use_mcpp: False
         mcp_enabled_servers: ["time", "ddg-search"] # 启用的 MCP 服务器
+        # 模型可以如何使用各个工具：'allow' 直接运行，'confirm' 等你回复“是”后运行，
+        # 'deny' 不向模型提供该工具。
+        mcp_tool_policy:
+          default: 'allow' # 用于下面未列出的工具
+          tools: {} # 例如 {fetch_content: 'confirm', search: 'deny'}
 
       hume_ai_agent:
         api_key: ''

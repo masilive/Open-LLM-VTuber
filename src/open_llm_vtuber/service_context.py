@@ -20,6 +20,7 @@ from .mcpp.tool_manager import ToolManager
 from .mcpp.mcp_client import MCPClient
 from .mcpp.tool_executor import ToolExecutor
 from .mcpp.tool_adapter import ToolAdapter
+from .config_manager.agent import MCPToolPolicy
 
 from .asr.asr_factory import ASRFactory
 from .tts.tts_factory import TTSFactory
@@ -116,6 +117,7 @@ class ServiceContext:
         enabled_servers,
         tool_manager: ToolManager | None = None,
         mcp_prompt: str = "",
+        tool_policy: MCPToolPolicy | None = None,
     ):
         """Initializes MCP components based on configuration.
 
@@ -125,6 +127,7 @@ class ServiceContext:
             tool_manager: Already discovered tools to reuse, which avoids
                 starting every MCP server again for each client.
             mcp_prompt: Prompt string that belongs to ``tool_manager``.
+            tool_policy: Which tools run, need approval or are blocked.
         """
         logger.debug(
             f"Initializing MCP components: use_mcpp={use_mcpp}, enabled_servers={enabled_servers}"
@@ -165,7 +168,9 @@ class ServiceContext:
                     openai_tools,
                     claude_tools,
                     raw_tools,
-                ) = await self.tool_adapter.get_tool_bundle(enabled_servers)
+                ) = await self.tool_adapter.get_tool_bundle(
+                    enabled_servers, tool_policy
+                )
                 self.tool_manager = ToolManager(
                     formatted_tools_openai=openai_tools,
                     formatted_tools_claude=claude_tools,
@@ -184,7 +189,9 @@ class ServiceContext:
             self.mcp_server_registery, self.send_text, self.client_uid
         )
         if self.tool_manager:
-            self.tool_executor = ToolExecutor(self.mcp_client, self.tool_manager)
+            self.tool_executor = ToolExecutor(
+                self.mcp_client, self.tool_manager, tool_policy
+            )
         else:
             logger.warning("ToolManager not available. ToolExecutor not created.")
 
@@ -263,6 +270,7 @@ class ServiceContext:
             settings.mcp_enabled_servers,
             tool_manager=tool_manager,
             mcp_prompt=mcp_prompt,
+            tool_policy=settings.mcp_tool_policy,
         )
 
         self.agent_engine = (
@@ -359,7 +367,9 @@ class ServiceContext:
         previous_client, self.mcp_client = self.mcp_client, None
         try:
             await self._init_mcp_components(
-                settings.use_mcpp, settings.mcp_enabled_servers
+                settings.use_mcpp,
+                settings.mcp_enabled_servers,
+                tool_policy=settings.mcp_tool_policy,
             )
 
             # init agent from character config

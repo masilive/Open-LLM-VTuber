@@ -7,6 +7,7 @@ from loguru import logger
 from .types import FormattedTool
 from .mcp_client import MCPClient
 from .server_registry import ServerRegistry
+from ..config_manager.agent import MCPToolPolicy
 
 
 class ToolAdapter:
@@ -76,6 +77,35 @@ class ToolAdapter:
             f"MC: Finished fetching tool info. Found {len(formatted_tools)} tools across enabled servers."
         )
         return servers_info, formatted_tools
+
+    @staticmethod
+    def _apply_policy(
+        policy: MCPToolPolicy,
+        servers_info: Dict[str, Dict[str, str]],
+        formatted_tools: Dict[str, FormattedTool],
+    ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, FormattedTool]]:
+        """Remove denied tools and report policy entries that match nothing."""
+        unknown = sorted(set(policy.tools) - set(formatted_tools))
+        if unknown:
+            # A misspelt name would otherwise leave the tool on the default.
+            logger.warning(
+                "MC: mcp_tool_policy names tools that no enabled server provides: "
+                f"{', '.join(unknown)}"
+            )
+
+        def allowed(tools: dict) -> dict:
+            return {
+                name: value
+                for name, value in tools.items()
+                if policy.action_for(name) != "deny"
+            }
+
+        servers_info = {
+            server: allowed(tools)
+            for server, tools in servers_info.items()
+            if allowed(tools)
+        }
+        return servers_info, allowed(formatted_tools)
 
     def construct_mcp_prompt_string(
         self, servers_info: Dict[str, Dict[str, str]]
@@ -217,7 +247,7 @@ class ToolAdapter:
             param_schema["items"] = {"type": "string"}
 
     async def get_tool_bundle(
-        self, enabled_servers: List[str]
+        self, enabled_servers: List[str], policy: Optional[MCPToolPolicy] = None
     ) -> Tuple[
         str, List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, FormattedTool]
     ]:
@@ -225,6 +255,7 @@ class ToolAdapter:
 
         Args:
             enabled_servers: Names of the MCP servers to query.
+            policy: Tools it denies are left out, so the model never sees them.
 
         Returns:
             The MCP prompt string, the OpenAI tools, the Claude tools and the raw
@@ -236,6 +267,10 @@ class ToolAdapter:
         servers_info, formatted_tools_dict = await self.get_server_and_tool_info(
             enabled_servers
         )
+        if policy:
+            servers_info, formatted_tools_dict = self._apply_policy(
+                policy, servers_info, formatted_tools_dict
+            )
         mcp_prompt_string = self.construct_mcp_prompt_string(servers_info)
         openai_tools, claude_tools = self.format_tools_for_api(formatted_tools_dict)
         logger.info("MC: Dynamic tool construction complete.")

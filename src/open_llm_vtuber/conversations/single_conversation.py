@@ -8,6 +8,7 @@ import numpy as np
 from .conversation_utils import (
     create_batch_input,
     process_agent_output,
+    show_approval_request,
     send_conversation_start_signals,
     process_user_input,
     finalize_conversation_turn,
@@ -67,6 +68,10 @@ async def process_single_conversation(
             await send_conversation_end_signal(websocket_send, None, session_emoji)
             return full_response
 
+        # A proactive prompt is the server's own text, not the user's reply.
+        if not (metadata and metadata.get("proactive_speak")):
+            context.agent_engine.observe_user_message(input_text)
+
         # Create batch input
         batch_input = create_batch_input(
             input_text=input_text,
@@ -107,6 +112,14 @@ async def process_single_conversation(
                     logger.debug(f"Sending tool status update: {output_item}")
 
                     await websocket_send(json.dumps(output_item))
+                    await show_approval_request(
+                        output_item,
+                        context.character_config,
+                        context.live2d_model,
+                        context.tts_engine,
+                        websocket_send,
+                        tts_manager,
+                    )
 
                 elif isinstance(output_item, (SentenceOutput, AudioOutput)):
                     # Handle SentenceOutput or AudioOutput

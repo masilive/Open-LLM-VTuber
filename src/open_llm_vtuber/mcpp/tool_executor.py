@@ -6,13 +6,16 @@ from typing import (
     Any,
     List,
     Literal,
+    Optional,
     Union,
     AsyncIterator,
 )
 
 from .types import ToolCallObject
 from .mcp_client import MCPClient
+from .tool_approval import ToolApprovals, format_call
 from .tool_manager import ToolManager
+from ..config_manager.agent import MCPToolPolicy
 
 # Keeps one verbose tool from filling the model's context window.
 MAX_TOOL_RESULT_CHARS = 20_000
@@ -31,9 +34,45 @@ class ToolExecutor:
         self,
         mcp_client: MCPClient,
         tool_manager: ToolManager,
+        policy: Optional[MCPToolPolicy] = None,
     ):
         self._mcp_client = mcp_client
         self._tool_manager = tool_manager
+        self._policy = policy or MCPToolPolicy()
+        self.approvals = ToolApprovals()
+
+    def _refusal(self, tool_name: str, tool_input: Any) -> Optional[tuple[dict, str]]:
+        """Apply the tool policy to one call.
+
+        Returns:
+            None when the call may run; otherwise the fields of the status update
+            and the result to give the model.
+        """
+        action = self._policy.action_for(tool_name)
+        if action == "deny":
+            logger.warning(f"Tool policy blocked '{tool_name}'.")
+            return (
+                {"content": f"Blocked by the tool policy: {tool_name} was not run."},
+                f"Error: Tool '{tool_name}' is blocked by the user's tool policy.",
+            )
+        if action != "confirm" or not self._tool_manager.get_tool(tool_name):
+            return None
+        if self.approvals.take(tool_name, tool_input):
+            return None
+        self.approvals.hold(tool_name, tool_input)
+        logger.info(f"Holding '{tool_name}' until the user approves it.")
+        call = format_call(tool_name, tool_input)
+        return (
+            {
+                "content": f'Waiting for your approval. Reply "yes" to run: {call}',
+                # The frontend hides "content", so the conversation shows this
+                # itself: the user must see the call, not the model's account of it.
+                "approval_request": call,
+            },
+            f"Error: {tool_name} was not run because it needs the user's approval. "
+            "Tell the user what you want to do with it and ask them to reply "
+            '"yes". Do not say that it ran.',
+        )
 
     def parse_tool_call(self, call: Union[Dict[str, Any], ToolCallObject]) -> tuple:
         """Parse tool call from different formats.
@@ -219,6 +258,27 @@ class ToolExecutor:
                 if formatted_result:
                     tool_results_for_llm.append(formatted_result)
                 continue  # Skip execution logic for this call
+
+            refusal = self._refusal(tool_name, tool_input)
+            if refusal:
+                status_fields, told_to_model = refusal
+                yield {
+                    "type": "tool_call_status",
+                    "tool_id": tool_id,
+                    "tool_name": tool_name,
+                    "status": "error",
+                    **status_fields,
+                    "timestamp": datetime.datetime.now(
+                        datetime.timezone.utc
+                    ).isoformat()
+                    + "Z",
+                }
+                formatted_result = self.format_tool_result(
+                    caller_mode, tool_id, told_to_model, True
+                )
+                if formatted_result:
+                    tool_results_for_llm.append(formatted_result)
+                continue
 
             # Yield 'running' status before execution
             yield {

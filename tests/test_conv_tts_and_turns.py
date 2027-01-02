@@ -119,6 +119,11 @@ class Agent:
         self.items = items
         self.last_response_failed = failed
         self.inputs = []
+        self.heard = []
+
+    def observe_user_message(self, text):
+        """Record what the human said."""
+        self.heard.append(text)
 
     async def chat(self, batch_input):
         """Stream the scripted reply."""
@@ -532,3 +537,41 @@ async def test_chain_end_is_not_sent_twice_to_the_speaker():
         ("force-new-message", "a"),
         ("conversation-chain-end", "a"),
     ]
+
+
+@pytest.mark.parametrize(
+    "metadata, heard", [(None, ["yes"]), ({"proactive_speak": True}, [])]
+)
+async def test_only_the_human_is_heard(tmp_path, metadata, heard):
+    agent = Agent()
+    context = make_context(tmp_path, agent)
+
+    async def send(message):
+        """Discard outgoing messages."""
+
+    await process_single_conversation(context, send, "a", "yes", metadata=metadata)
+
+    assert agent.heard == heard
+
+
+async def test_a_held_tool_call_is_written_into_the_chat(tmp_path, history):
+    status = {
+        "type": "tool_call_status",
+        "status": "error",
+        "approval_request": 'fetch_content {"url": "http://example.test"}',
+    }
+    client = Client()
+    context = make_context(tmp_path, Agent(status, sentence("May I?")), history)
+
+    response = await converse(context, client)
+
+    shown = [m for m in client.messages if m["type"] == "audio"]
+    assert shown[0]["audio"] is None
+    assert shown[0]["display_text"]["text"] == (
+        '[Approval needed] Reply "yes" to run: '
+        'fetch_content {"url": "http://example.test"} '
+    )
+    assert shown[0]["display_text"]["name"] == "Ann"
+    # The server's notice is not the AI's reply.
+    assert response == "May I?"
+    assert stored(history) == [("human", "hello"), ("ai", "May I?")]
